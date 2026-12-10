@@ -224,19 +224,18 @@ impl Fixture {
         .expect("VAT draft")
     }
 
-    async fn approve_vat(&self) -> vat::VatReturnSummary {
+    // Downstream year-end/replay setup only: retained engineering history is
+    // not evidence that the draft is eligible for a new VAT approval.
+    async fn historical_vat_approval(&self) -> vat::VatReturnSummary {
         let draft = self.vat_draft().await;
-        vat::vat_return_approve(
+        crate::common::vat_history::seed_historical_vat_approval(
             &self.pool,
             &self.workspace,
-            &VatReturnApproveInput {
-                reviewed_revision: draft.review_revision.clone().expect("review revision"),
-                vat_return_id: draft.id,
-                idempotency_key: "vat-approve".into(),
-            },
+            &draft,
+            "vat-approve",
         )
         .await
-        .expect("invoice_method VAT approval prerequisite")
+        .expect("historical VAT approval fixture for downstream year-end/replay tests")
     }
 
     async fn year_end_draft(&self) -> year_end::YearEndPackageSummary {
@@ -440,9 +439,9 @@ async fn rejects_new_mutation(mutation: Mutation, cash: bool) {
         None
     };
     let package = if matches!(mutation, Mutation::YearEndApproval) {
-        // Approve the configured annual VAT period and capture a current ledger
+        // Seed the historical annual VAT approval and capture a current ledger
         // fingerprint BEFORE conversion. Missing prerequisites must not make RED.
-        f.approve_vat().await;
+        f.historical_vat_approval().await;
         Some(f.year_end_draft().await)
     } else {
         None
@@ -834,11 +833,11 @@ async fn cash_preserves_drafts_evidence_csv_expenses_and_preparatory_packages() 
         b"%PDF-1.4 retained bank statement"
     );
 
-    // Year-end creation already requires approved VAT. Prepare that under the
-    // supported method, then prove legacy cash does not newly block drafting.
+    // Year-end creation already requires approved VAT. Seed explicit approval
+    // history, then prove legacy cash does not newly block drafting.
     let closing = Fixture::new().await;
     closing.issued("closing-history").await;
-    closing.approve_vat().await;
+    closing.historical_vat_approval().await;
     closing.legacy_cash().await;
     assert_eq!(closing.year_end_draft().await.status, "draft");
 }
@@ -863,7 +862,7 @@ async fn positive_workflow_and_replays_preserve_history(cash: bool) {
     let recorded = reconciliation::invoice_payment_record(&f.pool, &f.workspace, &direct_request)
         .await
         .expect("invoice-method direct payment");
-    let vat = f.approve_vat().await;
+    let vat = f.historical_vat_approval().await;
     let package = f.year_end_draft().await;
     let year_end_request = YearEndPackageApproveInput {
         package_id: package.id.clone(),

@@ -1,5 +1,7 @@
 pub mod common;
 
+use common::vat_history::seed_historical_vat_approval;
+
 use oppenbokforing_desktop_lib::{
     counterparties::{self, CounterpartyCreateInput},
     db::connect_workspace,
@@ -187,8 +189,8 @@ async fn approval_state(pool: &SqlitePool) -> Vec<String> {
         "SELECT COALESCE(json_group_array(json_object('id',id,'period',fiscal_period_id,'status',status,'rule',rule_version_id,'approved',approved_at,'export',export_path,'revision',review_revision,'snapshot',review_snapshot_json,'snapshotHash',review_snapshot_hash)), '[]') FROM (SELECT * FROM vat_returns ORDER BY id)",
         "SELECT COALESCE(json_group_array(json_object('id',id,'return',vat_return_id,'box',box_code,'amount',amount_minor,'hash',source_query_hash)), '[]') FROM (SELECT * FROM vat_return_boxes ORDER BY id)",
         "SELECT COALESCE(json_group_array(json_object('id',id,'status',status)), '[]') FROM (SELECT * FROM fiscal_periods ORDER BY id)",
-        "SELECT COALESCE(json_group_array(json_object('id',id,'metadata',metadata_json)), '[]') FROM (SELECT * FROM audit_events WHERE action = 'vat_return_approved' ORDER BY id)",
-        "SELECT COALESCE(json_group_array(json_object('id',id,'payload',payload_json,'key',idempotency_key)), '[]') FROM (SELECT * FROM local_jobs WHERE job_type = 'vat_return_approve' ORDER BY id)",
+        "SELECT COALESCE(json_group_array(json_object('id',id,'metadata',metadata_json,'createdAt',created_at)), '[]') FROM (SELECT * FROM audit_events WHERE action = 'vat_return_approved' ORDER BY id)",
+        "SELECT COALESCE(json_group_array(json_object('id',id,'payload',payload_json,'key',idempotency_key,'status',status,'attempts',attempts,'lastError',last_error,'createdAt',created_at,'updatedAt',updated_at)), '[]') FROM (SELECT * FROM local_jobs WHERE job_type = 'vat_return_approve' ORDER BY id)",
     ] {
         state.push(sqlx::query_scalar(query).fetch_one(pool).await.unwrap());
     }
@@ -218,8 +220,82 @@ async fn assert_stale_unchanged(pool: &SqlitePool, workspace: &str, input: &VatR
     );
 }
 
+async fn assert_preparation_unsupported(pool: &SqlitePool, workspace: &str, input: &VatReturnApproveInput) {
+    let before = approval_state(pool).await;
+    let err = vat::vat_return_approve(pool, workspace, input)
+        .await
+        .expect_err("a valid review is necessary but does not authorize preparation");
+    assert_eq!(err.code, "vat_preparation_unsupported");
+    assert_eq!(approval_state(pool).await, before);
+}
+
 #[tokio::test]
-async fn unchanged_approval_preserves_exact_reviewed_rows_and_trace_and_binds_replay() {
+async fn reviewed_draft_without_preparation_evidence_cannot_be_approved() {
+    let (_dir, pool, workspace) = setup_posting().await;
+    post(&pool, &workspace, "recognition-is-not-preparation")
+        .await
+        .unwrap();
+    let reviewed = annual_draft(&pool, &workspace, "no-preparation-coverage").await;
+    let before = approval_state(&pool).await;
+
+    let err = vat::vat_return_approve(&pool, &workspace, &approval(&reviewed, "approve-uncovered"))
+        .await
+        .expect_err("invoice recognition evidence cannot authorize VAT approval");
+    assert_eq!(err.code, "vat_preparation_unsupported");
+    assert_eq!(approval_state(&pool).await, before);
+
+    let inspected = vat::vat_return_get(
+        &pool,
+        &workspace,
+        &VatReturnGetInput { vat_return_id: reviewed.id.clone() },
+    )
+    .await
+    .expect("uncovered draft remains inspectable");
+    assert_eq!(inspected.status, "draft");
+    assert_eq!(inspected.review_revision, reviewed.review_revision);
+}
+
+#[tokio::test]
+async fn approval_without_current_preparation_coverage_replays_retained_history() {
+    let (_dir, pool, workspace) = setup_posting().await;
+    post(&pool, &workspace, "historical-sale").await.unwrap();
+    let retained = annual_draft(&pool, &workspace, "historical-return").await;
+    let input = approval(&retained, "historical-approval");
+
+    // Model a database created before the preparation guard. No test-only
+    // policy switch should allow the application to approve new data.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE vat_returns SET status = 'approved', approved_at = '2027-01-02T00:00:00Z' WHERE id = ?1")
+        .bind(&retained.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fiscal_periods SET status = 'locked' WHERE id = ?1")
+        .bind(&retained.fiscal_period_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let before = approval_state(&pool).await;
+    let recovery = vat::vat_return_approve(&pool, &workspace, &input)
+        .await
+        .expect("an old approval can acquire a replay binding");
+    assert_eq!(recovery.status, "approved");
+    assert_eq!(recovery.review_revision, retained.review_revision);
+    assert_eq!(&approval_state(&pool).await[..4], &before[..4]);
+
+    let bound = approval_state(&pool).await;
+    assert_ne!(bound[4], before[4], "first call binds the replay key");
+    let replayed = vat::vat_return_approve(&pool, &workspace, &input)
+        .await
+        .expect("matching key replays the old approval");
+    assert_eq!(serde_json::to_value(replayed).unwrap(), serde_json::to_value(recovery).unwrap());
+    assert_eq!(approval_state(&pool).await, bound);
+}
+
+#[tokio::test]
+async fn historical_approval_replay_preserves_exact_reviewed_rows_and_trace()  {
     let (_dir, pool, workspace) = setup_posting().await;
     post(&pool, &workspace, "sale").await.unwrap();
     let reviewed = annual_draft(&pool, &workspace, "draft").await;
@@ -234,7 +310,7 @@ async fn unchanged_approval_preserves_exact_reviewed_rows_and_trace_and_binds_re
     .unwrap();
     let rows_before = approval_state(&pool).await[1].clone();
     let input = approval(&reviewed, "approve");
-    let approved = vat::vat_return_approve(&pool, &workspace, &input)
+    let approved = seed_historical_vat_approval(&pool, &workspace, &reviewed, &input.idempotency_key)
         .await
         .unwrap();
     assert_eq!(approved.status, "approved");
@@ -303,7 +379,7 @@ async fn unchanged_approval_preserves_exact_reviewed_rows_and_trace_and_binds_re
 async fn fresh_key_on_an_already_approved_return_is_bound_without_reapproving_history() {
     let (_dir, pool, workspace) = setup().await;
     let reviewed = draft(&pool, &workspace, "q1").await;
-    vat::vat_return_approve(&pool, &workspace, &approval(&reviewed, "first-key"))
+    seed_historical_vat_approval(&pool, &workspace, &reviewed, "first-key")
         .await
         .unwrap();
     let other = vat::vat_return_draft_create(
@@ -396,10 +472,7 @@ async fn late_posting_requires_regeneration_and_old_review_cannot_approve_new_dr
         scenario.expected["regeneratedBox49Minor"].as_i64()
     );
     assert_stale_unchanged(&pool, &workspace, &approval(&old, "approve-old")).await;
-    let approved = vat::vat_return_approve(&pool, &workspace, &approval(&fresh, "approve-fresh"))
-        .await
-        .unwrap();
-    assert_eq!(approved.box49_amount_minor, fresh.box49_amount_minor);
+    assert_preparation_unsupported(&pool, &workspace, &approval(&fresh, "approve-fresh")).await;
 }
 
 #[tokio::test]
@@ -447,9 +520,7 @@ async fn equal_totals_do_not_hide_added_offsetting_source_records() {
     };
     assert_eq!(amounts(&reviewed), amounts(&fresh));
     assert_ne!(reviewed.review_revision, fresh.review_revision);
-    vat::vat_return_approve(&pool, &workspace, &approval(&fresh, "fresh"))
-        .await
-        .unwrap();
+    assert_preparation_unsupported(&pool, &workspace, &approval(&fresh, "fresh")).await;
 }
 
 #[tokio::test]
@@ -510,9 +581,7 @@ async fn semantic_profile_and_rule_changes_invalidate_but_profile_timestamps_do_
         .execute(&pool)
         .await
         .unwrap();
-    vat::vat_return_approve(&pool, &workspace, &approval(&reviewed, "unchanged"))
-        .await
-        .unwrap();
+    assert_preparation_unsupported(&pool, &workspace, &approval(&reviewed, "unchanged")).await;
 }
 
 #[tokio::test]
@@ -551,9 +620,7 @@ async fn unchanged_regeneration_replaces_revision_not_review_and_replay_cannot_r
     .await
     .unwrap();
     assert_eq!(current.review_revision, new.review_revision);
-    vat::vat_return_approve(&pool, &workspace, &approval(&new, "fresh-approve"))
-        .await
-        .unwrap();
+    assert_preparation_unsupported(&pool, &workspace, &approval(&new, "fresh-approve")).await;
 }
 
 #[tokio::test]
@@ -588,56 +655,29 @@ async fn workspace_scoping_cannot_approve_another_workspaces_revision() {
 }
 
 #[tokio::test]
-async fn concurrent_posting_and_approval_cannot_both_commit_against_old_review() {
+async fn concurrent_posting_cannot_leave_unvalidated_approval_or_lock() {
     for _ in 0..6 {
         let (dir, pool, workspace) = setup_posting().await;
         let other = connect_workspace(&dir.path().join("workspace.sqlite"))
             .await
             .unwrap();
         let reviewed = annual_draft(&pool, &workspace, "review").await;
+        let before = approval_state(&pool).await;
         let input = approval(&reviewed, "approve");
         let invoice = posting_input(&other, &workspace, "racing-sale").await;
         let (approval_result, posting_result) = tokio::join!(
             vat::vat_return_approve(&pool, &workspace, &input),
             invoicing::issue_invoice(&other, &workspace, &invoice),
         );
-        assert!(
-            !(approval_result.is_ok() && posting_result.is_ok()),
-            "no changed source may commit under an old approval"
-        );
-        if let Ok(approved) = approval_result {
-            let error = posting_result.expect_err("approval locks the competing posting date");
-            assert_eq!(
-                error.code, "locked_period",
-                "authorization failure is not race evidence"
-            );
-            assert_eq!(approved.box49_amount_minor, 0);
-            assert_eq!(approved.review_revision, reviewed.review_revision);
-            assert_eq!(
-                approval_state(&pool).await[1],
-                approval_state(&other).await[1]
-            );
-        } else {
-            let error = approval_result.unwrap_err();
-            assert_eq!(error.code, "validation_error");
-            assert!(
-                error.message.contains("Regenerate"),
-                "must reject the stale review, not authorization"
-            );
-            let issued = posting_result.expect("real posting should win if approval is stale");
-            assert!(issued.voucher_id.is_some());
-            let current = vat::vat_return_get(
-                &pool,
-                &workspace,
-                &VatReturnGetInput {
-                    vat_return_id: reviewed.id,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(current.status, "draft");
-            assert_eq!(current.box49_amount_minor, 0);
+        let error = approval_result.expect_err("an uncovered draft never commits");
+        match error.code.as_str() {
+            "vat_preparation_unsupported" => {}
+            "validation_error" => assert!(error.message.contains("Regenerate")),
+            _ => panic!("unexpected approval error: {error:?}"),
         }
+        let issued = posting_result.expect("unvalidated approval cannot lock the posting date");
+        assert!(issued.voucher_id.is_some());
+        assert_eq!(before, approval_state(&pool).await);
     }
 }
 
@@ -795,38 +835,7 @@ async fn posting_commit_while_approval_waits_requires_fresh_review() {
     assert_eq!(before, approval_state(&pool).await);
     let fresh = annual_draft(&pool, &workspace, "fresh").await;
     assert_eq!(fresh.box49_amount_minor, 2_500);
-    vat::vat_return_approve(&pool, &workspace, &approval(&fresh, "fresh-approve"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn approval_failure_rolls_back_status_lock_audit_and_replay_together() {
-    for trigger in [
-        "CREATE TRIGGER reject_approval_audit BEFORE INSERT ON audit_events WHEN NEW.action = 'vat_return_approved' BEGIN SELECT RAISE(ABORT, 'test audit failure'); END",
-        "CREATE TRIGGER reject_approval_replay BEFORE INSERT ON local_jobs WHEN NEW.job_type = 'vat_return_approve' BEGIN SELECT RAISE(ABORT, 'test replay failure'); END",
-    ] {
-        let (_dir, pool, workspace) = setup_posting().await;
-        post(&pool, &workspace, "sale").await.unwrap();
-        let reviewed = annual_draft(&pool, &workspace, "review").await;
-        sqlx::query(trigger).execute(&pool).await.unwrap();
-        let before = approval_state(&pool).await;
-        let result = vat::vat_return_approve(&pool, &workspace, &approval(&reviewed, "approve")).await;
-        let error = result.expect_err("injected failure must abort the approval transaction");
-        assert_eq!(error.code, "storage_error", "must reach the injected database failure, not an authorization rejection");
-        assert_eq!(before, approval_state(&pool).await);
-        let trigger_name = if trigger.contains("reject_approval_audit") {
-            "reject_approval_audit"
-        } else {
-            "reject_approval_replay"
-        };
-        sqlx::query(&format!("DROP TRIGGER {trigger_name}")).execute(&pool).await.unwrap();
-        let approved = vat::vat_return_approve(&pool, &workspace, &approval(&reviewed, "approve"))
-            .await.expect("rolled-back key and unchanged review remain approvable");
-        assert_eq!(approved.status, "approved");
-        assert_eq!(approved.box49_amount_minor, 2_500);
-        assert_eq!(approved.review_revision, reviewed.review_revision);
-    }
+    assert_preparation_unsupported(&pool, &workspace, &approval(&fresh, "fresh-approve")).await;
 }
 
 #[tokio::test]
@@ -846,6 +855,7 @@ async fn concurrent_regeneration_and_approval_never_approve_an_unreviewed_revisi
             .await
             .unwrap();
         let reviewed = draft(&pool, &workspace, "review").await;
+        let before = approval_state(&pool).await;
         let approve = approval(&reviewed, "approve");
         let regenerate = VatReturnDraftCreateInput {
             period_key: "2026-Q1".into(),
@@ -855,11 +865,13 @@ async fn concurrent_regeneration_and_approval_never_approve_an_unreviewed_revisi
             vat::vat_return_approve(&pool, &workspace, &approve),
             vat::vat_return_draft_create(&other, &workspace, &regenerate),
         );
-        assert_ne!(
-            approved.is_ok(),
-            regenerated.is_ok(),
-            "exactly one competing operation commits"
-        );
+        let error = approved.expect_err("preparation remains unsupported regardless of writer order");
+        match error.code.as_str() {
+            "vat_preparation_unsupported" => {}
+            "validation_error" => assert!(error.message.contains("Regenerate")),
+            _ => panic!("unexpected approval error: {error:?}"),
+        }
+        let regenerated = regenerated.expect("no uncovered approval can block regeneration");
         let current = vat::vat_return_get(
             &pool,
             &workspace,
@@ -869,13 +881,10 @@ async fn concurrent_regeneration_and_approval_never_approve_an_unreviewed_revisi
         )
         .await
         .unwrap();
-        if approved.is_ok() {
-            assert_eq!(current.status, "approved");
-            assert_eq!(current.review_revision, reviewed.review_revision);
-        } else {
-            assert_eq!(current.status, "draft");
-            assert_ne!(current.review_revision, reviewed.review_revision);
-            assert_stale_unchanged(&pool, &workspace, &approve).await;
-        }
+        assert_eq!(current.status, "draft");
+        assert_eq!(current.review_revision, regenerated.review_revision);
+        assert_ne!(current.review_revision, reviewed.review_revision);
+        assert_eq!(&approval_state(&pool).await[2..], &before[2..], "no lock, approval audit or replay binding");
+        assert_stale_unchanged(&pool, &workspace, &approve).await;
     }
 }

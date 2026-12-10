@@ -1,3 +1,5 @@
+pub mod common;
+
 use oppenbokforing_desktop_lib::{
     db::connect_workspace,
     profiles::{self, TaxProfileSaveInput, VatProfileSaveInput},
@@ -111,17 +113,14 @@ async fn reporting_frequency_change_is_rejected_after_vat_return_work_but_allowe
         "quarterly"
     );
 
-    vat::vat_return_approve(
+    common::vat_history::seed_historical_vat_approval(
         &pool,
         &workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: quarterly_return.review_revision.clone().expect("review revision"),
-            vat_return_id: quarterly_return.id,
-            idempotency_key: "approve-quarterly-q1".to_string(),
-        },
+        &quarterly_return,
+        "historical-quarterly-q1-approval",
     )
     .await
-    .expect("approve quarterly return");
+    .expect("historical approved quarterly return");
 
     let err = profiles::save_vat_profile(
         &pool,

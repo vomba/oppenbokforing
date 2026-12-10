@@ -7,7 +7,7 @@ use oppenbokforing_desktop_lib::{
     profiles::{self, BusinessProfileSaveInput, TaxProfileSaveInput, VatProfileSaveInput},
     state::load_golden_scenario,
     tax_tasks::{self, TaxTaskListInput},
-    vat::{self, VatReturnApproveInput, VatReturnDraftCreateInput, VatReturnExportInput, VatReturnTraceInput},
+    vat::{self, VatReturnDraftCreateInput, VatReturnExportInput, VatReturnTraceInput},
     workspace::ensure_workspace_ready,
 };
 use std::fs;
@@ -212,17 +212,14 @@ async fn tax_task_calendar_keeps_exported_approved_return_external_submission_re
     )
     .await
     .expect("draft");
-    vat::vat_return_approve(
+    common::vat_history::seed_historical_vat_approval(
         &pool,
         &workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: draft.review_revision.clone().expect("review revision"),
-            vat_return_id: draft.id.clone(),
-            idempotency_key: "tax-task-approve".to_string(),
-        },
+        &draft,
+        "tax-task-historical-approval",
     )
     .await
-    .expect("approve");
+    .expect("historical approved VAT");
     vat::vat_return_export(
         &pool,
         &workspace_id,

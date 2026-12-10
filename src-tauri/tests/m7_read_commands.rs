@@ -9,7 +9,7 @@ use oppenbokforing_desktop_lib::{
     invoicing::{self, InvoiceCreateDraftInput, InvoiceIssueInput, InvoiceLineInput},
     ledger::{self, VoucherGetInput, VoucherListInput},
     profiles::{self, BusinessProfileSaveInput, TaxProfileSaveInput, VatProfileSaveInput},
-    vat::{self, VatReturnApproveInput, VatReturnDraftCreateInput},
+    vat::{self, VatReturnDraftCreateInput},
     year_end::{self, YearEndPackageCreateInput, YearEndReadinessInput},
     workspace::ensure_workspace_ready,
 };
@@ -288,7 +288,7 @@ async fn m7_document_list_unattached_only() {
 }
 
 #[tokio::test]
-async fn m7_fiscal_period_list_includes_locked_after_vat_approve() {
+async fn m7_fiscal_period_list_includes_locked_historically_approved_vat() {
     let (_dir, pool, workspace_id, _data_dir) = bootstrap_workspace("M7 fiscal periods").await;
 
     let draft = vat::vat_return_draft_create(
@@ -302,17 +302,14 @@ async fn m7_fiscal_period_list_includes_locked_after_vat_approve() {
     .await
     .expect("vat draft");
 
-    vat::vat_return_approve(
+    common::vat_history::seed_historical_vat_approval(
         &pool,
         &workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: draft.review_revision.clone().expect("review revision"),
-            vat_return_id: draft.id,
-            idempotency_key: "vat-approve-read".to_string(),
-        },
+        &draft,
+        "historical-vat-approval-read",
     )
     .await
-    .expect("vat approve");
+    .expect("historical approved VAT");
 
     let periods = vat::fiscal_period_list(&pool, &workspace_id)
         .await
@@ -511,7 +508,7 @@ async fn m7_year_end_readiness_reports_unfiled_vat_periods() {
     );
 }
 
-async fn approve_all_vat_quarters(pool: &sqlx::SqlitePool, workspace_id: &str) {
+async fn seed_historical_vat_quarters(pool: &sqlx::SqlitePool, workspace_id: &str) {
     for quarter in ["2026-Q1", "2026-Q2", "2026-Q3", "2026-Q4"] {
         let draft = vat::vat_return_draft_create(
             pool,
@@ -523,17 +520,14 @@ async fn approve_all_vat_quarters(pool: &sqlx::SqlitePool, workspace_id: &str) {
         )
         .await
         .expect("vat draft");
-        vat::vat_return_approve(
+        common::vat_history::seed_historical_vat_approval(
             pool,
             workspace_id,
-            &VatReturnApproveInput {
-                reviewed_revision: draft.review_revision.clone().expect("review revision"),
-                vat_return_id: draft.id,
-                idempotency_key: format!("m7-vat-approve-{quarter}"),
-            },
+            &draft,
+            &format!("m7-historical-vat-approval-{quarter}"),
         )
         .await
-        .expect("vat approve");
+        .expect("historical approved VAT");
     }
 }
 
@@ -604,7 +598,7 @@ async fn m7_year_end_readiness_get_is_read_only() {
     let (_dir, pool, workspace_id, data_dir) =
         bootstrap_workspace("M7 readiness read-only").await;
 
-    approve_all_vat_quarters(&pool, &workspace_id).await;
+    seed_historical_vat_quarters(&pool, &workspace_id).await;
 
     let package = year_end::year_end_package_create(
         &pool,
@@ -654,7 +648,7 @@ async fn m7_year_end_readiness_ready_when_vat_filed_and_draft_package() {
     let (_dir, pool, workspace_id, _data_dir) =
         bootstrap_workspace("M7 readiness ready draft").await;
 
-    approve_all_vat_quarters(&pool, &workspace_id).await;
+    seed_historical_vat_quarters(&pool, &workspace_id).await;
 
     year_end::year_end_package_create(
         &pool,

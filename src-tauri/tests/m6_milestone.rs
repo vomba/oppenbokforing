@@ -430,7 +430,7 @@ async fn m6_validate_rejects_parent_directory_in_package_path() {
 }
 
 #[tokio::test]
-async fn m6_sie_export_regenerates_missing_file_on_retry() {
+async fn m6_sie_export_does_not_regenerate_missing_file_on_retry() {
     let dir = tempdir().expect("tempdir");
     let (pool, workspace_id, data_dir) = setup_workspace_with_invoice(&dir).await;
 
@@ -449,7 +449,7 @@ async fn m6_sie_export_regenerates_missing_file_on_retry() {
     let sie_path = data_dir.join("exports").join(&export.export_path);
     fs::remove_file(&sie_path).expect("delete sie file");
 
-    let healed = sie::sie_export_create(
+    let error = sie::sie_export_create(
         &pool,
         &workspace_id,
         &SieExportCreateInput {
@@ -459,10 +459,11 @@ async fn m6_sie_export_regenerates_missing_file_on_retry() {
         },
     )
     .await
-    .expect("idempotent heal");
+    .expect_err("a missing original must not be regenerated under the old identity");
 
-    assert_eq!(healed.export_path, export.export_path);
-    assert!(sie_path.is_file());
+    assert_eq!(error.code, "sie_export_unverified");
+    assert!(error.message.contains("new SIE export"));
+    assert!(!sie_path.exists());
 }
 
 #[tokio::test]

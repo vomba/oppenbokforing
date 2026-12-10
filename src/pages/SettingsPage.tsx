@@ -29,7 +29,7 @@ export function SettingsPage() {
   const [fiscalYear, setFiscalYear] = useState(2026)
   const [integrations, setIntegrations] = useState<IntegrationStatusResponse | null>(null)
   const [settings, setSettings] = useState<WorkspaceSettings | null>(null)
-  const exportKey = useRef<string | null>(null)
+  const sieAttempt = useRef<{ key: string; fiscalYear: number; chooseAnotherDirectory: boolean } | null>(null)
 
   useEffect(() => {
     if (!workspace) return
@@ -187,18 +187,37 @@ export function SettingsPage() {
     if (busy) return
     setBusy(true)
     try {
-      const exportDirectory = await chooseExportDirectory()
+      const attempt = sieAttempt.current
+      const exportDirectory = attempt?.chooseAnotherDirectory
+        ? await pickDirectory(t(locale, "settings.defaultExportDirectory"), settings?.defaultExportDirectory)
+        : await chooseExportDirectory()
       if (!exportDirectory) {
         setStatus(t(locale, "settings.exportCancelled"))
         return
       }
-      const idempotencyKey = exportKey.current ?? crypto.randomUUID()
-      exportKey.current = idempotencyKey
-      const result = await sieExportCreate({ fiscalYear, idempotencyKey, exportDirectory })
-      exportKey.current = null
+      const idempotencyKey = attempt?.key ?? crypto.randomUUID()
+      const attemptYear = attempt?.fiscalYear ?? fiscalYear
+      sieAttempt.current = { key: idempotencyKey, fiscalYear: attemptYear, chooseAnotherDirectory: false }
+      const result = await sieExportCreate({ fiscalYear: attemptYear, idempotencyKey, exportDirectory })
+      sieAttempt.current = null
       setStatus(`${t(locale, "settings.exportDone")}: ${result.exportPath}`)
     } catch (error) {
-      setStatus(appErrorMessage(error, t(locale, "settings.sieExportFailed")))
+      const code = error && typeof error === "object" && "code" in error ? error.code : null
+      if (code === "sie_export_unverified") {
+        // Never retry with new data automatically. The next explicit click creates a new export.
+        sieAttempt.current = null
+        setStatus(t(locale, "settings.sieExportUnverified"))
+      } else if (
+        (code === "sie_export_destination_conflict" || code === "sie_export_destination_unavailable") &&
+        sieAttempt.current
+      ) {
+        sieAttempt.current.chooseAnotherDirectory = true
+        setStatus(t(locale, code === "sie_export_destination_conflict"
+          ? "settings.sieExportDestinationConflict"
+          : "settings.sieExportDestinationUnavailable"))
+      } else {
+        setStatus(appErrorMessage(error, t(locale, "settings.sieExportFailed")))
+      }
     } finally {
       setBusy(false)
     }

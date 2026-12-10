@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest"
 import { LocaleProvider } from "../context/LocaleContext"
 import { SimpleModeProvider } from "../context/SimpleModeContext"
 import { WorkspaceProvider } from "../context/WorkspaceContext"
-import { workspaceSettingsSave } from "../lib/commands"
+import { sieExportCreate, workspaceSettingsGet, workspaceSettingsSave } from "../lib/commands"
+import { pickDirectory } from "../lib/dialogs"
 import { SettingsPage } from "./SettingsPage"
 
 const workspace = {
@@ -85,6 +86,52 @@ describe("SettingsPage", () => {
       expect(screen.getByText("/tmp/workspace.sqlite")).toBeInTheDocument()
       expect(screen.getByText("/tmp/data")).toBeInTheDocument()
     })
+  })
+
+  it.each([
+    ["sie_export_unverified", "ursprungliga SIE-filen kunde inte verifieras", false],
+    ["sie_export_destination_conflict", "redan en annan fil med samma namn", true],
+    ["sie_export_destination_unavailable", "Den ursprungliga exporten sparades", true],
+  ] as const)("handles %s without silently starting a new export", async (code, message, sameKey) => {
+    const exportSie = vi.mocked(sieExportCreate)
+    exportSie.mockReset()
+    exportSie.mockRejectedValueOnce({ code }).mockResolvedValueOnce({
+      exportPath: "/tmp/other/export.se",
+      fiscalYear: 2026,
+      voucherCount: 1,
+      accountCount: 3,
+    })
+    const picker = vi.mocked(pickDirectory)
+    picker.mockReset()
+    if (sameKey) {
+      vi.mocked(workspaceSettingsGet).mockResolvedValueOnce({
+        id: "settings-1",
+        locale: "sv",
+        updaterEnabled: false,
+        defaultExportDirectory: "/tmp/first",
+        defaultBackupDirectory: null,
+        dashboardTourCompleted: true,
+        simpleMode: false,
+      })
+    } else {
+      picker.mockResolvedValueOnce("/tmp/first")
+    }
+    picker.mockResolvedValueOnce("/tmp/other")
+    renderSettings()
+    if (sameKey) {
+      expect(await screen.findByDisplayValue("/tmp/first")).toBeInTheDocument()
+    }
+    const button = await screen.findByRole("button", { name: "Exportera SIE (typ 4)" })
+    fireEvent.click(button)
+    expect(await screen.findByText(new RegExp(message))).toBeInTheDocument()
+    expect(exportSie).toHaveBeenCalledTimes(1)
+    fireEvent.click(button)
+    expect(await screen.findByText(/\/tmp\/other\/export\.se/)).toBeInTheDocument()
+    expect(exportSie).toHaveBeenCalledTimes(2)
+    const [first, second] = exportSie.mock.calls
+    expect(first[0].exportDirectory).toBe("/tmp/first")
+    expect(second[0].exportDirectory).toBe("/tmp/other")
+    expect(second[0].idempotencyKey === first[0].idempotencyKey).toBe(sameKey)
   })
 
   it("persists simple mode when the toggle changes", async () => {

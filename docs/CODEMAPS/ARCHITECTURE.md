@@ -128,9 +128,9 @@ verification. Changed content is a new export, not an identical retry.
 
 A corrupt or missing approved artifact must not silently become a current-ledger replacement.
 
-**Current gap:** generic publication can replace destinations. SIE and accountant
-package replay do not universally verify hashes. The owning service specs retain
-the detailed observed limits.
+**Current gap:** generic publication can replace destinations. SIE uses distinct,
+hash-verified artifacts and no-clobber publication; accountant-package replay does
+not verify each file. The owning service specs retain the detailed limits.
 
 ## Major subsystems
 

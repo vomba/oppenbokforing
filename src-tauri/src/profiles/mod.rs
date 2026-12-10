@@ -1,5 +1,5 @@
 mod accounting_method;
-pub(crate) use accounting_method::ensure_invoice_timing_supported;
+pub(crate) use accounting_method::{ensure_invoice_timing_supported, method_error};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};

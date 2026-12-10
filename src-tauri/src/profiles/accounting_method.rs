@@ -2,6 +2,18 @@ use sqlx::{Executor, Sqlite, Transaction};
 
 use crate::error::AppError;
 
+pub(crate) fn method_error(message: &'static str, code: &'static str) -> AppError {
+    let mut error = AppError::validation(message, "accountingMethod");
+    if let Some(detail) = error
+        .details
+        .as_mut()
+        .and_then(|details| details.first_mut())
+    {
+        detail.code = code.into();
+    }
+    error
+}
+
 pub(crate) async fn ensure_invoice_timing_supported<'e, E>(
     executor: E,
     workspace_id: &str,
@@ -17,13 +29,13 @@ where
     .await?;
     match method.as_deref() {
         Some("invoice_method") => Ok(()),
-        Some("cash_method") => Err(AppError::validation(
+        Some("cash_method") => Err(method_error(
             "Cash-method invoice-timed recognition and approval are unavailable on this route. Only separately reviewed cash transitions may post; legacy timing requires reviewed remediation. Inspection and retained evidence remain available.",
-            "accountingMethod",
+            "cash_timing_unsupported",
         )),
-        _ => Err(AppError::validation(
+        _ => Err(method_error(
             "A supported accounting method is required before posting or approval. Review the business profile.",
-            "accountingMethod",
+            "accounting_method_required",
         )),
     }
 }
@@ -49,9 +61,9 @@ pub(super) async fn ensure_method_selection_allowed(
         false
     };
     if cash_identity && accounting_method != "cash_method" {
-        return Err(AppError::validation(
+        return Err(method_error(
             "Accounting method cannot change after issued cash identity, even before receipt posting. A reviewed method transition is required.",
-            "accountingMethod",
+            "accounting_method_cash_identity_frozen",
         ));
     }
     let changes_posted_method: bool = sqlx::query_scalar(
@@ -68,9 +80,9 @@ pub(super) async fn ensure_method_selection_allowed(
     .fetch_one(&mut **tx)
     .await?;
     if changes_posted_method {
-        return Err(AppError::validation(
+        return Err(method_error(
             "Accounting method cannot change through ordinary settings after posting. A reviewed method transition or legacy remediation is required; posted history must be preserved.",
-            "accountingMethod",
+            "accounting_method_posting_frozen",
         ));
     }
     Ok(())

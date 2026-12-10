@@ -227,7 +227,7 @@ export function VatPage() {
       setVatReturn(approved)
       setStatus(t(locale, "vat.approved"))
     } catch (error) {
-      if (isCurrent(reviewedContext)) setStatus(appErrorMessage(error, t(locale, "vat.approveFailed")))
+      if (isCurrent(reviewedContext)) setStatus(appErrorMessage(error, t(locale, "vat.approveFailed"), locale))
     } finally {
       if (isCurrent(reviewedContext)) setBusy(false)
     }

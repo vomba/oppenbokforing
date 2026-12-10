@@ -717,6 +717,10 @@ async fn rejects_posted_method_change(route: SaveRoute, from_cash: bool) {
         Ok(()) => panic!("ordinary save unexpectedly changed method after a posted voucher (database unchanged: {})", before == after),
     };
     assert_method_error(&error, false);
+    assert_eq!(
+        error.details.as_ref().unwrap()[0].code,
+        "accounting_method_posting_frozen"
+    );
     assert!(
         error.message.to_lowercase().contains("post"),
         "must explain the posting boundary: {error:?}"
@@ -1314,10 +1318,9 @@ async fn cash_identity_freezes_both_serialized_profile_save_routes_without_vouch
         let error = save_method(&f, route, "invoice_method")
             .await
             .expect_err("cash identity freezes method before receipt voucher");
-        assert_eq!(
-            error.details.unwrap()[0].field.as_deref(),
-            Some("accountingMethod")
-        );
+        let details = error.details.unwrap();
+        assert_eq!(details[0].field.as_deref(), Some("accountingMethod"));
+        assert_eq!(details[0].code, "accounting_method_cash_identity_frozen");
         assert_eq!(before, database_snapshot(&f.pool).await);
         save_method(&f, route, "cash_method").await.unwrap();
     }
@@ -1371,10 +1374,9 @@ async fn cash_identity_cannot_use_legacy_settlement_or_credit_after_external_met
         .await
         .unwrap_err(),
     ] {
-        assert_eq!(
-            error.details.unwrap()[0].field.as_deref(),
-            Some("accountingMethod")
-        );
+        let details = error.details.unwrap();
+        assert_eq!(details[0].field.as_deref(), Some("accountingMethod"));
+        assert_eq!(details[0].code, "cash_timing_unsupported");
     }
     assert_eq!(before, database_snapshot(&f.pool).await);
 }

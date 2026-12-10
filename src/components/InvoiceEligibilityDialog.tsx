@@ -83,7 +83,7 @@ export function InvoiceEligibilityDialog({ invoice, idempotencyKey, onCancel, on
         setPreflight(result)
       }
     } catch (error) {
-      if (alive.current) setError(`${t(locale, "eligibility.blocked")} ${appErrorMessage(error, "")}`)
+      if (alive.current) setError(`${t(locale, "eligibility.blocked")} ${appErrorMessage(error, "", locale)}`)
     } finally {
       pending.current = false
       if (alive.current) { setBusy(false); onBusyChange(false) }
@@ -104,7 +104,7 @@ export function InvoiceEligibilityDialog({ invoice, idempotencyKey, onCancel, on
     } catch (error) {
       if (alive.current) {
         setPreflight(null)
-        setError(`${t(locale, "eligibility.freshReview")} ${appErrorMessage(error, "")}`)
+        setError(`${t(locale, "eligibility.freshReview")} ${appErrorMessage(error, "", locale)}`)
       }
     } finally {
       pending.current = false

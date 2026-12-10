@@ -199,7 +199,7 @@ export function DocumentsPage() {
       )
       await refreshInbox()
     } catch (error) {
-      setStatus(appErrorMessage(error, t(locale, "documents.invoicePaymentRecordFailed")))
+      setStatus(appErrorMessage(error, t(locale, "documents.invoicePaymentRecordFailed"), locale))
     } finally {
       setBusy(false)
     }
@@ -281,7 +281,7 @@ export function DocumentsPage() {
       setSelectedStagedId("")
       await refreshInbox()
     } catch (error) {
-      setStatus(appErrorMessage(error, t(locale, "documents.matchFailed")))
+      setStatus(appErrorMessage(error, t(locale, "documents.matchFailed"), locale))
     } finally {
       setBusy(false)
     }

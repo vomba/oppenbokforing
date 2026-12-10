@@ -241,7 +241,7 @@ export function InvoicesPage() {
         tVars(locale, "invoices.credited", { number: credited.invoiceNumber ?? credited.id }),
       )
     } catch (error) {
-      setStatus(appErrorMessage(error, t(locale, "invoices.creditFailed")))
+      setStatus(appErrorMessage(error, t(locale, "invoices.creditFailed"), locale))
     } finally {
       setBusy(false)
     }

@@ -871,8 +871,18 @@ async fn reclaim_removes_expired_prebuild_staging_tree() {
     );
 }
 
+#[test]
+fn desktop_startup_does_not_sweep_recent_workspace_backup_staging() {
+    // Architectural guard: recovery belongs to an explicitly opened workspace,
+    // not the desktop startup hook. This does not claim GUI launch coverage.
+    let startup = include_str!("../src/lib.rs");
+    let workspace_commands = include_str!("../src/commands.rs");
+    assert!(!startup.contains("cleanup_stale_backup_staging_at_startup"));
+    assert!(workspace_commands.contains("cleanup_stale_backup_staging_for_workspace"));
+}
+
 #[tokio::test]
-async fn startup_cleanup_preserves_live_staging_lease() {
+async fn explicit_workspace_cleanup_preserves_live_staging_lease() {
     let (_dir, pool, workspace_id) = backup_test_workspace().await;
     let job_type = "workspace_backup_create";
     let idempotency_key = "live-prebuild-staging";
@@ -896,11 +906,11 @@ async fn startup_cleanup_preserves_live_staging_lease() {
 
     backup::cleanup_stale_backup_staging_for_workspace(&pool)
         .await
-        .expect("startup cleanup");
+        .expect("workspace cleanup");
 
     assert!(
         staging_root.exists(),
-        "startup cleanup must never remove staging held by a live lease"
+        "workspace cleanup must never remove staging held by a live lease"
     );
     backup::discard_recorded_backup_staging(
         &pool,

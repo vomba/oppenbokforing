@@ -59,6 +59,7 @@ export function OnboardingPage() {
     [draft.salarySek, draft.businessProfitSek],
   )
 
+  const profileFieldsDisabled = profilesLoading || busy || profilesLoadFailed
   const canAdvance = canAdvanceOnboardingStep(step, draft, sekValid)
   const complianceMessages =
     compliance && !compliance.passed ? profileComplianceFailureMessages(compliance) : []
@@ -450,6 +451,7 @@ export function OnboardingPage() {
                 {t(locale, "onboarding.tax.statusHelp")}
               </HelpTip>
               <select
+                disabled={profileFieldsDisabled}
                 value={draft.taxStatus}
                 onChange={(event) =>
                   updateDraft("taxStatus", event.target.value as OnboardingDraft["taxStatus"])
@@ -470,6 +472,7 @@ export function OnboardingPage() {
               </HelpTip>
               <input
                 inputMode="decimal"
+                disabled={profileFieldsDisabled}
                 value={draft.salarySek}
                 onChange={(event) => updateDraft("salarySek", event.target.value)}
               />
@@ -481,6 +484,7 @@ export function OnboardingPage() {
               </HelpTip>
               <input
                 inputMode="decimal"
+                disabled={profileFieldsDisabled}
                 value={draft.businessProfitSek}
                 onChange={(event) => updateDraft("businessProfitSek", event.target.value)}
               />
@@ -497,6 +501,7 @@ export function OnboardingPage() {
               </HelpTip>
               <select
                 aria-label={t(locale, "onboarding.vat.status")}
+                disabled={profileFieldsDisabled}
                 value={draft.vatStatus}
                 onChange={(event) =>
                   updateDraft("vatStatus", event.target.value as OnboardingDraft["vatStatus"])
@@ -512,6 +517,7 @@ export function OnboardingPage() {
             <label>
               {t(locale, "onboarding.vat.period")}
               <select
+                disabled={profileFieldsDisabled}
                 value={draft.reportingPeriod}
                 onChange={(event) =>
                   updateDraft(
@@ -530,6 +536,7 @@ export function OnboardingPage() {
                 {t(locale, "onboarding.vat.voluntaryRegistrationDate")}
                 <input
                   type="date"
+                  disabled={profileFieldsDisabled}
                   value={draft.voluntaryRegistrationDate}
                   onChange={(event) => updateDraft("voluntaryRegistrationDate", event.target.value)}
                 />
@@ -543,6 +550,7 @@ export function OnboardingPage() {
                 </HelpTip>
                 <select
                   aria-label={t(locale, "onboarding.vat.deadlineRegime")}
+                  disabled={profileFieldsDisabled}
                   value={draft.vatFilingDeadlineRegime ?? ""}
                   onChange={(event) =>
                     updateDraft("vatFilingDeadlineRegime", event.target.value || null)
@@ -560,6 +568,7 @@ export function OnboardingPage() {
             <label>
               {t(locale, "onboarding.vat.method")}
               <select
+                disabled={profileFieldsDisabled}
                 value={draft.accountingMethod}
                 onChange={(event) =>
                   updateDraft(

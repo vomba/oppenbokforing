@@ -2,14 +2,15 @@ use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use sqlx::{Row, SqlitePool};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 use uuid::Uuid;
 
-use crate::{
-    audit::record_event,
-    error::AppError,
-    workspace::{fiscal_year_id_for_year, resolve_workspace_exports_dir},
-};
+use crate::{audit::record_event_tx, error::AppError, workspace::fiscal_year_id_for_year};
+
+mod artifact;
 
 const JOB_SIE_EXPORT: &str = "sie_export_create";
 const PROGRAM_NAME: &str = "ÖppenBokföring";
@@ -189,6 +190,8 @@ async fn load_sie_data(
 ) -> Result<LoadedSieData, AppError> {
     let fiscal_year_id = fiscal_year_id_for_year(pool, workspace_id, fiscal_year).await?;
 
+    // All values rendered for a new identity come from the same SQLite view.
+    let mut snapshot = pool.begin().await?;
     let fiscal_year_row = sqlx::query(
         r#"
         SELECT starts_on, ends_on FROM fiscal_years
@@ -197,7 +200,7 @@ async fn load_sie_data(
     )
     .bind(&fiscal_year_id)
     .bind(workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *snapshot)
     .await?
     .ok_or_else(|| AppError::validation("Fiscal year not found", "fiscalYear"))?;
     let fiscal_year_dates = SieFiscalYearDates::from_stored(
@@ -214,7 +217,7 @@ async fn load_sie_data(
         "#,
     )
     .bind(workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *snapshot)
     .await?;
 
     let company_name = company_name.unwrap_or_else(|| "Enskild firma".to_string());
@@ -236,7 +239,7 @@ async fn load_sie_data(
     )
     .bind(workspace_id)
     .bind(&fiscal_year_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
 
     let voucher_rows = sqlx::query(
@@ -249,7 +252,7 @@ async fn load_sie_data(
     )
     .bind(workspace_id)
     .bind(&fiscal_year_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
 
     let line_rows = sqlx::query(
@@ -264,8 +267,10 @@ async fn load_sie_data(
     )
     .bind(workspace_id)
     .bind(&fiscal_year_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
+
+    snapshot.commit().await?;
 
     let mut lines_by_voucher: BTreeMap<String, Vec<SieLine>> = BTreeMap::new();
     let mut referenced_accounts = BTreeSet::new();
@@ -343,194 +348,153 @@ fn idempotency_fiscal_year_mismatch() -> AppError {
 struct IdempotentSieExportPayload {
     fiscal_year: i32,
     summary: SieExportSummary,
+    // Legacy workspace/year filenames lacked verifiable per-export integrity.
+    integrity: Option<artifact::Integrity>,
 }
 
-async fn check_sie_export_idempotency(
+async fn cached_export(
     pool: &SqlitePool,
     workspace_id: &str,
-    idempotency_key: &str,
+    key: &str,
+    fiscal_year: i32,
 ) -> Result<Option<IdempotentSieExportPayload>, AppError> {
-    let payload: Option<String> = sqlx::query_scalar(
-        r#"
-        SELECT payload_json FROM local_jobs
-        WHERE workspace_id = ?1 AND job_type = ?2 AND idempotency_key = ?3
-        LIMIT 1
-        "#,
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, payload_json FROM local_jobs
+         WHERE workspace_id = ?1 AND job_type = ?2 AND idempotency_key = ?3",
     )
     .bind(workspace_id)
     .bind(JOB_SIE_EXPORT)
-    .bind(idempotency_key)
+    .bind(key)
     .fetch_optional(pool)
     .await?;
-
-    let Some(json) = payload else {
+    let Some((id, json)) = row else {
         return Ok(None);
     };
 
-    let parsed: IdempotentSieExportPayload =
-        serde_json::from_str(&json).map_err(|e| AppError::internal(e.to_string()))?;
-    Ok(Some(parsed))
-}
-
-async fn publish_sie_summary(
-    pool: &SqlitePool,
-    workspace_id: &str,
-    exports_path: &str,
-    database_path: &str,
-    summary: SieExportSummary,
-    export_directory: Option<&str>,
-    rel_path: &str,
-) -> Result<SieExportSummary, AppError> {
-    let filename = std::path::Path::new(rel_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("export.se");
-    let published_path = crate::paths::publish_export_artifact(
-        pool,
-        workspace_id,
-        exports_path,
-        database_path,
-        rel_path,
-        export_directory,
-        filename,
-    )
-    .await?;
-    Ok(SieExportSummary {
-        export_path: published_path,
-        fiscal_year: summary.fiscal_year,
-        voucher_count: summary.voucher_count,
-        account_count: summary.account_count,
-    })
-}
-
-async fn ensure_sie_export_file(
-    pool: &SqlitePool,
-    workspace_id: &str,
-    idempotency_key: &str,
-    cached: &IdempotentSieExportPayload,
-    export_directory: Option<&str>,
-) -> Result<SieExportSummary, AppError> {
-    let (exports_path, database_path): (String, String) = sqlx::query_as(
-        r#"
-        SELECT exports_path, database_path FROM workspaces WHERE id = ?1 LIMIT 1
-        "#,
-    )
-    .bind(workspace_id)
-    .fetch_one(pool)
-    .await?;
-
-    let export_root = resolve_workspace_exports_dir(&exports_path, &database_path)?;
-    let export_path = export_root.join(&cached.summary.export_path);
-    let data = load_sie_data(pool, workspace_id, cached.fiscal_year).await?;
-    let summary = SieExportSummary {
-        export_path: cached.summary.export_path.clone(),
-        fiscal_year: cached.fiscal_year,
-        voucher_count: data.vouchers.len(),
-        account_count: data.accounts.len(),
-    };
-
-    if export_path.is_file()
-        && summary.voucher_count == cached.summary.voucher_count
-        && summary.account_count == cached.summary.account_count
-    {
-        return publish_sie_summary(
-            pool,
-            workspace_id,
-            &exports_path,
-            &database_path,
-            summary,
-            export_directory,
-            &cached.summary.export_path,
-        )
-        .await;
+    let cached: IdempotentSieExportPayload =
+        serde_json::from_str(&json).map_err(|_| artifact::unverified())?;
+    if cached.fiscal_year != fiscal_year {
+        return Err(idempotency_fiscal_year_mismatch());
     }
+    let id = Uuid::parse_str(&id).map_err(|_| artifact::unverified())?;
+    if cached.integrity.is_none()
+        || cached.summary.fiscal_year != fiscal_year
+        || cached.summary.export_path != artifact::relative_path(fiscal_year, id)
+    {
+        return Err(artifact::unverified());
+    }
+    Ok(Some(cached))
+}
 
+async fn workspace_sie_directory(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    create: bool,
+) -> Result<PathBuf, AppError> {
+    let (exports_path, database_path): (String, String) =
+        sqlx::query_as("SELECT exports_path, database_path FROM workspaces WHERE id = ?1")
+            .bind(workspace_id)
+            .fetch_one(pool)
+            .await?;
+    artifact::run_io(move || artifact::workspace_directory(&exports_path, &database_path, create))
+        .await
+}
+
+async fn publish_export(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    cached: IdempotentSieExportPayload,
+    export_directory: Option<&str>,
+) -> Result<SieExportSummary, AppError> {
+    let root = workspace_sie_directory(pool, workspace_id, false).await?;
+    let destination =
+        crate::paths::resolve_export_directory(pool, workspace_id, export_directory).await?;
+    let mut summary = cached.summary;
+    let integrity = cached.integrity.ok_or_else(artifact::unverified)?;
+    let relative_path = summary.export_path.clone();
+    summary.export_path = artifact::run_io(move || {
+        artifact::publish_verified(&root, &relative_path, &integrity, destination.as_deref())
+    })
+    .await?;
+    Ok(summary)
+}
+
+async fn create_workspace_export(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    key: &str,
+    fiscal_year: i32,
+) -> Result<IdempotentSieExportPayload, AppError> {
+    let data = load_sie_data(pool, workspace_id, fiscal_year).await?;
     let content = render_sie_type4(
         &data.company_name,
         &data.fiscal_year_dates,
         &data.accounts,
         &data.vouchers,
     );
-
-    let content_for_write = content;
-    let export_path_for_write = export_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-        if let Some(parent) = export_path_for_write.parent() {
-            std::fs::create_dir_all(parent).map_err(AppError::from)?;
-        }
-        std::fs::write(&export_path_for_write, content_for_write).map_err(AppError::from)
-    })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))??;
-
-    update_sie_export_payload(
-        pool,
-        workspace_id,
-        idempotency_key,
-        &IdempotentSieExportPayload {
-            fiscal_year: cached.fiscal_year,
-            summary: summary.clone(),
+    let id = Uuid::new_v4();
+    let integrity = artifact::Integrity::of(content.as_bytes());
+    let payload = IdempotentSieExportPayload {
+        fiscal_year,
+        summary: SieExportSummary {
+            export_path: artifact::relative_path(fiscal_year, id),
+            fiscal_year,
+            voucher_count: data.vouchers.len(),
+            account_count: data.accounts.len(),
         },
-    )
-    .await?;
+        integrity: Some(integrity.clone()),
+    };
+    let json = serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
+    let root = workspace_sie_directory(pool, workspace_id, true).await?;
+    let target = root.join(artifact::filename(fiscal_year, id));
+    let staged = artifact::run_io(move || artifact::stage(&root, content.as_bytes())).await?;
 
-    publish_sie_summary(
-        pool,
-        workspace_id,
-        &exports_path,
-        &database_path,
-        summary,
-        export_directory,
-        &cached.summary.export_path,
+    // Stage and sync bytes before taking the writer. While holding it, only the winner
+    // of the idempotency insert can publish. Audit and success become visible together.
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO local_jobs (id, workspace_id, job_type, status, payload_json, idempotency_key)
+         VALUES (?1, ?2, ?3, 'succeeded', ?4, ?5)
+         ON CONFLICT (workspace_id, job_type, idempotency_key) WHERE idempotency_key IS NOT NULL
+         DO NOTHING",
     )
-    .await
-}
-
-async fn update_sie_export_payload(
-    pool: &SqlitePool,
-    workspace_id: &str,
-    idempotency_key: &str,
-    payload: &IdempotentSieExportPayload,
-) -> Result<(), AppError> {
-    let payload_json =
-        serde_json::to_string(payload).map_err(|e| AppError::internal(e.to_string()))?;
-    sqlx::query(
-        r#"
-        UPDATE local_jobs
-        SET payload_json = ?1
-        WHERE workspace_id = ?2 AND job_type = ?3 AND idempotency_key = ?4
-        "#,
-    )
-    .bind(&payload_json)
+    .bind(id.to_string())
     .bind(workspace_id)
     .bind(JOB_SIE_EXPORT)
-    .bind(idempotency_key)
-    .execute(pool)
+    .bind(json)
+    .bind(key)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if inserted == 0 {
+        tx.rollback().await?;
+        return cached_export(pool, workspace_id, key, fiscal_year)
+            .await?
+            .ok_or_else(artifact::unverified);
+    }
+    record_event_tx(
+        &mut *tx,
+        workspace_id,
+        JOB_SIE_EXPORT,
+        "sie_export",
+        Some(&id.to_string()),
+        &serde_json::json!({
+            "exportPath": payload.summary.export_path,
+            "fiscalYear": fiscal_year,
+            "voucherCount": payload.summary.voucher_count,
+            "accountCount": payload.summary.account_count,
+            "integrity": integrity,
+            "idempotencyKey": key,
+        })
+        .to_string(),
+    )
     .await?;
-    Ok(())
-}
-
-async fn write_sie_export_file(
-    exports_path: &str,
-    database_path: &str,
-    rel_path: &str,
-    content: String,
-) -> Result<(), AppError> {
-    let export_dir = resolve_workspace_exports_dir(exports_path, database_path)?;
-    let export_path = export_dir.join(rel_path);
-    let parent = export_path
-        .parent()
-        .ok_or_else(|| AppError::internal("Invalid SIE export path".to_string()))?
-        .to_path_buf();
-
-    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-        std::fs::create_dir_all(&parent).map_err(AppError::from)?;
-        std::fs::write(&export_path, content).map_err(AppError::from)
-    })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))??;
-
-    Ok(())
+    artifact::run_io(move || artifact::persist(staged, &target).map_err(AppError::from)).await?;
+    // If the process or commit fails here, leave the complete, uniquely named file
+    // alone. A later request must never adopt it without the committed identity.
+    tx.commit().await?;
+    Ok(payload)
 }
 
 pub async fn sie_export_create(
@@ -538,127 +502,18 @@ pub async fn sie_export_create(
     workspace_id: &str,
     input: &SieExportCreateInput,
 ) -> Result<SieExportSummary, AppError> {
-    let idempotency_key = normalize_idempotency_key(&input.idempotency_key)?;
-
-    if let Some(cached) = check_sie_export_idempotency(pool, workspace_id, &idempotency_key).await?
-    {
-        if cached.fiscal_year != input.fiscal_year {
-            return Err(idempotency_fiscal_year_mismatch());
-        }
-        return ensure_sie_export_file(
-            pool,
-            workspace_id,
-            &idempotency_key,
-            &cached,
-            input.export_directory.as_deref(),
-        )
-        .await;
-    }
-
-    let data = load_sie_data(pool, workspace_id, input.fiscal_year).await?;
-
-    let content = render_sie_type4(
-        &data.company_name,
-        &data.fiscal_year_dates,
-        &data.accounts,
-        &data.vouchers,
-    );
-
-    let (exports_path, database_path): (String, String) = sqlx::query_as(
-        r#"
-        SELECT exports_path, database_path FROM workspaces WHERE id = ?1 LIMIT 1
-        "#,
-    )
-    .bind(workspace_id)
-    .fetch_one(pool)
-    .await?;
-
-    let filename = format!("sie-{}-{}.se", workspace_id, input.fiscal_year);
-    let rel_path = format!("sie/{filename}");
-
-    write_sie_export_file(&exports_path, &database_path, &rel_path, content).await?;
-
-    let summary = SieExportSummary {
-        export_path: rel_path.clone(),
-        fiscal_year: input.fiscal_year,
-        voucher_count: data.vouchers.len(),
-        account_count: data.accounts.len(),
+    let key = normalize_idempotency_key(&input.idempotency_key)?;
+    let artifact = match cached_export(pool, workspace_id, &key, input.fiscal_year).await? {
+        Some(artifact) => artifact,
+        None => create_workspace_export(pool, workspace_id, &key, input.fiscal_year).await?,
     };
-
-    let payload = serde_json::to_string(&IdempotentSieExportPayload {
-        fiscal_year: input.fiscal_year,
-        summary: summary.clone(),
-    })
-    .map_err(|e| AppError::internal(e.to_string()))?;
-
-    match sqlx::query(
-        r#"
-        INSERT INTO local_jobs (id, workspace_id, job_type, status, payload_json, idempotency_key)
-        VALUES (?1, ?2, ?3, 'succeeded', ?4, ?5)
-        "#,
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(workspace_id)
-    .bind(JOB_SIE_EXPORT)
-    .bind(&payload)
-    .bind(&idempotency_key)
-    .execute(pool)
-    .await
-    {
-        Ok(_) => {}
-        Err(error) if crate::error::is_sqlite_unique_violation(&error) => {
-            if let Some(cached) =
-                check_sie_export_idempotency(pool, workspace_id, &idempotency_key).await?
-            {
-                if cached.fiscal_year != input.fiscal_year {
-                    return Err(idempotency_fiscal_year_mismatch());
-                }
-                return ensure_sie_export_file(
-                    pool,
-                    workspace_id,
-                    &idempotency_key,
-                    &cached,
-                    input.export_directory.as_deref(),
-                )
-                .await;
-            }
-            return Err(error.into());
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    record_event(
+    publish_export(
         pool,
         workspace_id,
-        "sie_export_create",
-        "sie_export",
-        Some(&idempotency_key),
-        &serde_json::json!({
-            "exportPath": rel_path,
-            "fiscalYear": input.fiscal_year,
-            "voucherCount": data.vouchers.len(),
-        })
-        .to_string(),
-    )
-    .await?;
-
-    let published_path = crate::paths::publish_export_artifact(
-        pool,
-        workspace_id,
-        &exports_path,
-        &database_path,
-        &rel_path,
+        artifact,
         input.export_directory.as_deref(),
-        &filename,
     )
-    .await?;
-
-    Ok(SieExportSummary {
-        export_path: published_path,
-        fiscal_year: summary.fiscal_year,
-        voucher_count: summary.voucher_count,
-        account_count: summary.account_count,
-    })
+    .await
 }
 
 #[cfg(test)]

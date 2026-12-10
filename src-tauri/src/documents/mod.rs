@@ -183,7 +183,7 @@ async fn claim_document_import(
         }),
     };
     let payload_json =
-        serde_json::to_string(&payload).map_err(|error| AppError::internal(error.to_string()))?;
+        serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
 
     match sqlx::query(
         r#"
@@ -257,7 +257,7 @@ async fn reclaim_document_import_claim(
         return Ok(false);
     };
     let existing: IdempotentDocumentPayload =
-        serde_json::from_str(&payload).map_err(|error| AppError::internal(error.to_string()))?;
+        serde_json::from_str(&payload).map_err(crate::error::redacted_internal_from)?;
     if existing.content_sha256 != content_sha256 {
         return Err(AppError::validation(
             "Idempotency key was already used for a different document",
@@ -398,7 +398,7 @@ async fn finalize_document_import_claim(
         lease: None,
     };
     let payload_json =
-        serde_json::to_string(&payload).map_err(|error| AppError::internal(error.to_string()))?;
+        serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
     let result = sqlx::query(
         r#"
         UPDATE local_jobs
@@ -644,7 +644,7 @@ async fn check_idempotency(
     };
 
     let parsed: IdempotentDocumentPayload = serde_json::from_str(&payload)
-        .map_err(|error| AppError::internal(error.to_string()))?;
+        .map_err(crate::error::redacted_internal_from)?;
     Ok(parsed.document)
 }
 
@@ -858,7 +858,7 @@ pub async fn document_import(
             lease: None,
         };
         let payload_json =
-            serde_json::to_string(&payload).map_err(|error| AppError::internal(error.to_string()))?;
+            serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
         let finalized = sqlx::query(
             r#"
             UPDATE local_jobs

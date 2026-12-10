@@ -1497,7 +1497,7 @@ async fn check_idempotency_payload(
         return Ok(None);
     };
 
-    serde_json::from_str(&payload).map(Some).map_err(|error| AppError::internal(error.to_string()))
+    serde_json::from_str(&payload).map(Some).map_err(crate::error::redacted_internal_from)
 }
 
 pub async fn check_idempotency(
@@ -1581,7 +1581,7 @@ async fn record_idempotency_tx(
         credit_request: credit_request.cloned(),
     };
     let payload_json = serde_json::to_string(&payload)
-        .map_err(|error| AppError::internal(error.to_string()))?;
+        .map_err(crate::error::redacted_internal_from)?;
 
     sqlx::query(
         r#"

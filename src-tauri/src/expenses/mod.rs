@@ -166,7 +166,7 @@ async fn check_idempotency(
     };
 
     let parsed: IdempotentExpensePayload =
-        serde_json::from_str(&payload).map_err(|error| AppError::internal(error.to_string()))?;
+        serde_json::from_str(&payload).map_err(crate::error::redacted_internal_from)?;
     Ok(Some(parsed))
 }
 
@@ -191,7 +191,7 @@ async fn record_idempotency(
         result: result.clone(),
     };
     let payload_json =
-        serde_json::to_string(&payload).map_err(|error| AppError::internal(error.to_string()))?;
+        serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
 
     sqlx::query(
         r#"

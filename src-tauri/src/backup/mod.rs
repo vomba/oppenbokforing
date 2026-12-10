@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::{
     audit::{record_event, record_event_tx},
-    db::{connect_workspace, open_existing_workspace},
+    db::connect_workspace,
     error::{redacted_internal_from, redacted_storage_from, AppError},
 };
 
@@ -1570,21 +1570,6 @@ pub async fn cleanup_stale_backup_staging_for_workspace(pool: &SqlitePool) -> Re
         .await?;
     }
     Ok(())
-}
-
-pub async fn cleanup_stale_backup_staging_at_startup(app_data_dir: &Path) -> Result<(), AppError> {
-    let mut first_error = None;
-    for recent_workspace in crate::recent::list_recent_workspaces(app_data_dir)? {
-        let Ok(pool) = open_existing_workspace(Path::new(&recent_workspace.database_path)).await else {
-            continue;
-        };
-        if let Err(error) = cleanup_stale_backup_staging_for_workspace(&pool).await {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-    }
-    first_error.map_or(Ok(()), Err)
 }
 
 pub async fn recover_backup_create(

@@ -45,7 +45,9 @@ Create claims have five-minute token leases, renewed every 60 seconds by the
 command adapter. Recovery/finalization must use the current unexpired token.
 No-clobber publication precedes a fenced success/audit transaction; a stale owner
 cannot finalize another owner's claim. Retry semantics include staged publication
-recovery rather than blindly creating another package.
+recovery rather than blindly creating another package. The desktop app does not
+open recent databases to sweep staging at startup. Cleanup runs on explicit
+workspace open, and reclaim still removes expired staging on retry.
 
 Restore requires explicit confirmation and uses a fresh UUID directory.
 It decrypts/verifies in staging, preserves the logical workspace ID, and rewrites

@@ -60,23 +60,13 @@ use commands::{
 };
 #[cfg(feature = "desktop")]
 use state::AppState;
-#[cfg(feature = "desktop")]
-use tauri::Manager;
 
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     crate::documents::purge_stale_reveal_staging();
     tauri::Builder::default()
-        .setup(|app| {
-            if let Ok(app_data_dir) = app.path().app_data_dir() {
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::backup::cleanup_stale_backup_staging_at_startup(&app_data_dir)
-                        .await;
-                });
-            }
-            Ok(())
-        })
+        // Backup-staging recovery runs on explicit workspace open, not at startup.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(AppState::default())

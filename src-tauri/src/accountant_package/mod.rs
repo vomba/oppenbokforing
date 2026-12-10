@@ -20,6 +20,8 @@ use crate::{
     year_end::{self, YearEndPackageFindInput},
 };
 
+mod publication;
+
 const MANIFEST_VERSION: u32 = 1;
 const JOB_ACCOUNTANT_EXPORT: &str = "accountant_package_export_create";
 const MAX_VALIDATE_HASH_BYTES: u64 = 52_428_800;
@@ -130,9 +132,9 @@ fn resolve_package_path(
                 "packagePath",
             ));
         }
-        return path.canonicalize().map_err(|_| {
-            AppError::validation("Package manifest file not found", "packagePath")
-        });
+        return path
+            .canonicalize()
+            .map_err(|_| AppError::validation("Package manifest file not found", "packagePath"));
     }
     let joined = safe_join_under(&export_root, package_path, "packagePath")?;
     if joined.exists() {
@@ -202,15 +204,14 @@ async fn write_accountant_package_files(
     )
     .await?;
 
-    let (workspace_name, exports_path, database_path): (String, String, String) =
-        sqlx::query_as(
-            r#"
+    let (workspace_name, exports_path, database_path): (String, String, String) = sqlx::query_as(
+        r#"
             SELECT name, exports_path, database_path FROM workspaces WHERE id = ?1 LIMIT 1
             "#,
-        )
-        .bind(workspace_id)
-        .fetch_one(pool)
-        .await?;
+    )
+    .bind(workspace_id)
+    .fetch_one(pool)
+    .await?;
 
     let export_root = resolve_workspace_exports_dir(&exports_path, &database_path)?;
     fs::create_dir_all(package_root).map_err(AppError::from)?;
@@ -289,7 +290,10 @@ async fn write_accountant_package_files(
         workspace_id: workspace_id.to_string(),
         workspace_name: workspace_name.clone(),
         fiscal_year: input.fiscal_year,
-        created_at: manifest_body["createdAt"].as_str().unwrap_or_default().to_string(),
+        created_at: manifest_body["createdAt"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         entries: entries.clone(),
         manifest_sha256: manifest_sha256.clone(),
     };
@@ -398,9 +402,7 @@ fn verify_cached_package(
             "year-end-package.json" => "year_end",
             _ => return Err(invalid_cached_package()),
         };
-        if entry.entry_type != expected_type
-            || !seen.insert(entry.relative_path.as_str())
-        {
+        if entry.entry_type != expected_type || !seen.insert(entry.relative_path.as_str()) {
             return Err(invalid_cached_package());
         }
     }
@@ -409,6 +411,24 @@ fn verify_cached_package(
     }
 
     let manifest_path = cached_regular_file(export_root, &cached.package_path)?;
+    let package_root = manifest_path.parent().ok_or_else(invalid_cached_package)?;
+    verify_package_contents(package_root, expected)?;
+
+    Ok(AccountantPackageExportSummary {
+        package_path: cached.package_path.clone(),
+        manifest: expected.clone(),
+    })
+}
+
+fn verify_package_contents(
+    package_root: &Path,
+    expected: &AccountantPackageManifest,
+) -> Result<(), AppError> {
+    let kind = fs::symlink_metadata(package_root)?.file_type();
+    if !kind.is_dir() || kind.is_symlink() {
+        return Err(invalid_cached_package());
+    }
+    let manifest_path = cached_regular_file(package_root, "manifest.json")?;
     if fs::metadata(&manifest_path)?.len() > MAX_MANIFEST_BYTES {
         return Err(invalid_cached_package());
     }
@@ -427,7 +447,6 @@ fn verify_cached_package(
         return Err(invalid_cached_package());
     }
 
-    let package_root = manifest_path.parent().ok_or_else(invalid_cached_package)?;
     for entry in &expected.entries {
         let path = cached_regular_file(package_root, &entry.relative_path)?;
         if fs::metadata(&path)?.len() != entry.bytes {
@@ -439,10 +458,7 @@ fn verify_cached_package(
         }
     }
 
-    Ok(AccountantPackageExportSummary {
-        package_path: cached.package_path.clone(),
-        manifest: expected.clone(),
-    })
+    Ok(())
 }
 
 async fn replay_accountant_package(
@@ -470,8 +486,9 @@ async fn replay_accountant_package(
         if !fs::metadata(&verify_exports_path).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(invalid_cached_package());
         }
-        let export_root = resolve_workspace_exports_dir(&verify_exports_path, &verify_database_path)
-            .map_err(|_| invalid_cached_package())?;
+        let export_root =
+            resolve_workspace_exports_dir(&verify_exports_path, &verify_database_path)
+                .map_err(|_| invalid_cached_package())?;
         verify_cached_package(&export_root, &verify_workspace_id, &cached)
             .map_err(|_| invalid_cached_package())
     })
@@ -525,34 +542,18 @@ async fn publish_accountant_summary(
     summary: AccountantPackageExportSummary,
     export_directory: Option<&str>,
 ) -> Result<AccountantPackageExportSummary, AppError> {
-    if crate::paths::resolve_export_directory(pool, workspace_id, export_directory)
-        .await?
-        .is_none()
-    {
+    let Some(destination) =
+        crate::paths::resolve_export_directory(pool, workspace_id, export_directory).await?
+    else {
         return Ok(summary);
-    }
-
-    let rel_dir = package_directory_relative(&summary.package_path);
-    let published_dir = crate::paths::publish_export_directory(
-        pool,
-        workspace_id,
-        exports_path,
-        database_path,
-        &rel_dir,
-        export_directory,
-    )
-    .await?;
-    let manifest_name = Path::new(&summary.package_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("manifest.json");
-    Ok(AccountantPackageExportSummary {
-        package_path: Path::new(&published_dir)
-            .join(manifest_name)
-            .to_string_lossy()
-            .replace('\\', "/"),
-        manifest: summary.manifest,
+    };
+    let export_root = resolve_workspace_exports_dir(exports_path, database_path)?;
+    let workspace_id = workspace_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        publication::publish(&export_root, &workspace_id, summary, &destination)
     })
+    .await
+    .map_err(crate::error::redacted_internal_from)?
 }
 
 pub async fn accountant_package_export_create(
@@ -676,8 +677,7 @@ pub async fn accountant_package_import_validate(
     .fetch_one(pool)
     .await?;
 
-    let manifest_path =
-        resolve_package_path(&input.package_path, &exports_path, &database_path)?;
+    let manifest_path = resolve_package_path(&input.package_path, &exports_path, &database_path)?;
     if !manifest_path.exists() {
         return Ok(AccountantPackageValidateSummary {
             valid: false,
@@ -685,7 +685,9 @@ pub async fn accountant_package_import_validate(
             workspace_name: String::new(),
             fiscal_year: 0,
             entry_count: 0,
-            manual_fallback_hint: "Package manifest not found. Use SIE export or workspace backup for manual handoff.".to_string(),
+            manual_fallback_hint:
+                "Package manifest not found. Use SIE export or workspace backup for manual handoff."
+                    .to_string(),
         });
     }
 
@@ -699,10 +701,8 @@ pub async fn accountant_package_import_validate(
         }
         fs::read_to_string(&manifest_path).map_err(AppError::from)?
     };
-    let manifest: AccountantPackageManifest =
-        serde_json::from_str(&manifest_text).map_err(|_| {
-            AppError::validation("Invalid accountant package manifest", "packagePath")
-        })?;
+    let manifest: AccountantPackageManifest = serde_json::from_str(&manifest_text)
+        .map_err(|_| AppError::validation("Invalid accountant package manifest", "packagePath"))?;
 
     if manifest.version != MANIFEST_VERSION {
         return Ok(AccountantPackageValidateSummary {
@@ -711,7 +711,9 @@ pub async fn accountant_package_import_validate(
             workspace_name: manifest.workspace_name,
             fiscal_year: manifest.fiscal_year,
             entry_count: manifest.entries.len(),
-            manual_fallback_hint: "Unsupported package version. Export a new accountant package from Settings.".to_string(),
+            manual_fallback_hint:
+                "Unsupported package version. Export a new accountant package from Settings."
+                    .to_string(),
         });
     }
 
@@ -750,18 +752,19 @@ pub async fn accountant_package_import_validate(
         }
     }
 
-    let computed = hash_string(&serde_json::json!({
-        "version": manifest.version,
-        "workspaceId": manifest.workspace_id,
-        "workspaceName": manifest.workspace_name,
-        "fiscalYear": manifest.fiscal_year,
-        "createdAt": manifest.created_at,
-        "entries": manifest.entries,
-    })
-    .to_string());
+    let computed = hash_string(
+        &serde_json::json!({
+            "version": manifest.version,
+            "workspaceId": manifest.workspace_id,
+            "workspaceName": manifest.workspace_name,
+            "fiscalYear": manifest.fiscal_year,
+            "createdAt": manifest.created_at,
+            "entries": manifest.entries,
+        })
+        .to_string(),
+    );
 
-    let valid = computed == manifest.manifest_sha256
-        && manifest.workspace_id == workspace_id;
+    let valid = computed == manifest.manifest_sha256 && manifest.workspace_id == workspace_id;
     let workspace_mismatch = manifest.workspace_id != workspace_id;
 
     record_event(
@@ -781,7 +784,8 @@ pub async fn accountant_package_import_validate(
         fiscal_year: manifest.fiscal_year,
         entry_count: manifest.entries.len(),
         manual_fallback_hint: if valid {
-            "Package validated. Review files manually; live ledger import is not performed in v1.".to_string()
+            "Package validated. Review files manually; live ledger import is not performed in v1."
+                .to_string()
         } else if workspace_mismatch {
             "Package belongs to a different workspace. Export a package from this workspace or open the source workspace.".to_string()
         } else {

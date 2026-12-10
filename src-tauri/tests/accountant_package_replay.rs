@@ -221,6 +221,247 @@ impl Fixture {
     }
 }
 
+// Exercise the public API, not the directory-copy helper. An empty directory is
+// still somebody else's destination and must not be replaced by rename().
+#[tokio::test]
+async fn external_publication_preserves_preexisting_empty_directory() {
+    assert_external_collision_preserved(false).await;
+}
+
+#[tokio::test]
+async fn external_publication_preserves_preexisting_differing_files() {
+    assert_external_collision_preserved(true).await;
+}
+
+async fn assert_external_collision_preserved(with_files: bool) {
+    for replay in [false, true] {
+        let fixture = Fixture::new().await;
+        if replay {
+            fixture.create().await.unwrap();
+        }
+        let destination = fixture._dir.path().join("handoff");
+        let suffix = &digest(input().idempotency_key.as_bytes())[..8];
+        let package = destination.join(format!("2026-{suffix}"));
+        fs::create_dir_all(&package).unwrap();
+        if with_files {
+            fs::write(package.join("ledger.sie"), b"older accountant handoff").unwrap();
+            fs::write(package.join("unlisted.txt"), b"keep me too").unwrap();
+        }
+        let before = tree_state(&destination);
+        let db_before = fixture.durable_state().await;
+        let mut request = input();
+        request.export_directory = Some(destination.to_string_lossy().into_owned());
+        let result =
+            accountant_package_export_create(&fixture.pool, &fixture.workspace, &request).await;
+        assert!(
+            result.is_err(),
+            "existing destination must not be replaced: {result:?}"
+        );
+        assert_eq!(
+            tree_state(&destination),
+            before,
+            "preserve bytes, types and mtimes, with no staging debris"
+        );
+        if replay {
+            assert_eq!(fixture.durable_state().await, db_before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fresh_external_publication_succeeds_and_replays_read_only() {
+    let fixture = Fixture::new().await;
+    let destination = fixture._dir.path().join("handoff");
+    let mut request = input();
+    request.export_directory = Some(destination.to_string_lossy().into_owned());
+    let first = accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+        .await
+        .unwrap();
+    assert!(Path::new(&first.package_path).is_absolute());
+    assert!(Path::new(&first.package_path).is_file());
+    let files_before = tree_state(&destination);
+    let db_before = fixture.durable_state().await;
+    let replay = accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        serde_json::to_value(replay).unwrap()
+    );
+    assert_eq!(tree_state(&destination), files_before);
+    assert_eq!(fixture.durable_state().await, db_before);
+}
+
+#[tokio::test]
+async fn saved_external_default_also_preserves_existing_directory() {
+    let fixture = Fixture::new().await;
+    let first = fixture.create().await.unwrap();
+    let destination = fixture._dir.path().join("saved-default");
+    let package_name = Path::new(&first.package_path)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap();
+    fs::create_dir_all(destination.join(package_name)).unwrap();
+    sqlx::query("INSERT INTO workspace_settings (id,workspace_id,default_export_directory) VALUES (?1,?2,?3) ON CONFLICT(workspace_id) DO UPDATE SET default_export_directory=excluded.default_export_directory")
+        .bind(Uuid::new_v4().to_string()).bind(&fixture.workspace)
+        .bind(destination.to_string_lossy().as_ref()).execute(&fixture.pool).await.unwrap();
+    let before = tree_state(&destination);
+    let db_before = fixture.durable_state().await;
+    assert!(fixture.create().await.is_err());
+    assert_eq!(tree_state(&destination), before);
+    assert_eq!(fixture.durable_state().await, db_before);
+}
+
+#[tokio::test]
+async fn external_publication_copies_only_listed_entries_and_identical_replay_is_read_only() {
+    for legacy in [false, true] {
+        let fixture = Fixture::new().await;
+        let first = if legacy {
+            fixture.seed_legacy().await
+        } else {
+            fixture.create().await.unwrap()
+        };
+        let source = fixture.exports.join(&first.package_path);
+        let source = source.parent().unwrap();
+        fs::write(source.join("private-unlisted.txt"), b"not part of handoff").unwrap();
+        fs::create_dir(source.join("unlisted-directory")).unwrap();
+        fs::write(source.join("unlisted-directory/secret.txt"), b"private").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("private-unlisted.txt", source.join("unlisted-link")).unwrap();
+        let source_before = tree_state(&fixture.exports);
+        let db_before = fixture.durable_state().await;
+        let destination = fixture._dir.path().join("handoff");
+        let mut request = input();
+        request.export_directory = Some(destination.to_string_lossy().into_owned());
+        let published =
+            accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+                .await
+                .unwrap();
+        let published_manifest = Path::new(&published.package_path);
+        let published_root = published_manifest.parent().unwrap();
+        assert_eq!(
+            published_root.parent().unwrap(),
+            destination.canonicalize().unwrap()
+        );
+        let mut expected = vec!["manifest.json".to_owned()];
+        for entry in &first.manifest.entries {
+            expected.push(entry.relative_path.clone());
+            assert_eq!(
+                fs::read(published_root.join(&entry.relative_path)).unwrap(),
+                fs::read(source.join(&entry.relative_path)).unwrap()
+            );
+        }
+        expected.sort();
+        let mut actual = fs::read_dir(published_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            serde_json::to_value(&published.manifest).unwrap(),
+            serde_json::to_value(&first.manifest).unwrap()
+        );
+        let published_before = tree_state(&destination);
+        let replay = accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+            .await
+            .unwrap();
+        assert_eq!(replay.package_path, published.package_path);
+        assert_eq!(tree_state(&destination), published_before);
+        assert_eq!(tree_state(&fixture.exports), source_before);
+        assert_eq!(fixture.durable_state().await, db_before);
+    }
+}
+
+#[tokio::test]
+async fn external_publication_does_not_repair_or_adopt_modified_destinations() {
+    for case in ["changed", "missing", "extra", "file"] {
+        let fixture = Fixture::new().await;
+        fixture.create().await.unwrap();
+        let destination = fixture._dir.path().join("handoff");
+        let mut request = input();
+        request.export_directory = Some(destination.to_string_lossy().into_owned());
+        let published =
+            accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+                .await
+                .unwrap();
+        let package = Path::new(&published.package_path).parent().unwrap();
+        match case {
+            "changed" => fs::write(package.join("ledger.sie"), b"changed").unwrap(),
+            "missing" => fs::remove_file(package.join("evidence-index.json")).unwrap(),
+            "extra" => fs::write(package.join("extra.txt"), b"must not adopt").unwrap(),
+            "file" => {
+                fs::remove_dir_all(package).unwrap();
+                fs::write(package, b"not a directory").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = tree_state(&destination);
+        let db_before = fixture.durable_state().await;
+        assert!(
+            accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(tree_state(&destination), before, "{case}");
+        assert_eq!(fixture.durable_state().await, db_before, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_publication_rejects_destination_and_entry_symlinks_read_only() {
+    use std::os::unix::fs::symlink;
+    for directory_link in [false, true] {
+        let fixture = Fixture::new().await;
+        let original = fixture.seed_legacy().await;
+        let destination = fixture._dir.path().join("handoff");
+        let mut request = input();
+        request.export_directory = Some(destination.to_string_lossy().into_owned());
+        let published =
+            accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+                .await
+                .unwrap();
+        let package = Path::new(&published.package_path).parent().unwrap();
+        if directory_link {
+            fs::remove_dir_all(package).unwrap();
+            // Even a symlink to the verified original must not be adopted.
+            symlink(
+                fixture
+                    .exports
+                    .join(original.package_path)
+                    .parent()
+                    .unwrap(),
+                package,
+            )
+            .unwrap();
+        } else {
+            fs::remove_file(package.join("ledger.sie")).unwrap();
+            symlink(
+                fixture
+                    .exports
+                    .join(original.package_path)
+                    .with_file_name("ledger.sie"),
+                package.join("ledger.sie"),
+            )
+            .unwrap();
+        }
+        let before = tree_state(&destination);
+        let source_before = tree_state(&fixture.exports);
+        let db_before = fixture.durable_state().await;
+        assert!(
+            accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(tree_state(&destination), before);
+        assert_eq!(tree_state(&fixture.exports), source_before);
+        assert_eq!(fixture.durable_state().await, db_before);
+    }
+}
+
 #[tokio::test]
 async fn missing_completed_manifest_is_rejected_without_regeneration() {
     let fixture = Fixture::new().await;

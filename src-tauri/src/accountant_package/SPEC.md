@@ -42,9 +42,29 @@ each listed entry. Replay streams against each recorded length, so the import
 size cap does not invalidate older complete packages. Missing or modified
 originals cannot be rebuilt from the current ledger under an old key.
 
-New package directory identities and external directory publication still lack
-no-clobber guarantees. File publication, job storage, and audit do not form one
-transaction.
+External publication is accountant-specific: verify the internal package against
+its expected manifest, copy only the manifest and listed entries into a private
+same-parent staging directory, verify the staged manifest, lengths and hashes,
+then atomically publish with macOS `renamex_np(RENAME_EXCL)` or Linux
+`renameat2(RENAME_NOREPLACE)`. There is no replacing-rename/copy fallback. Other
+platforms, unsupported kernels and filesystems fail closed for new publication.
+A pre-existing destination (including an empty directory) is never removed or
+modified. Only a real directory with exactly the listed regular files and the
+same verified manifest and entry bytes may replay read-only; symlinks, extra
+files, missing files and differing files are rejected. A late destination arrival
+is subject to the same verification after the exclusive rename fails.
+
+This guarantees atomic visibility/no replacement, not crash durability (no fsync
+protocol) or protection against a hostile process concurrently swapping filesystem
+components during verification. The destination parent is canonicalized, and the
+stage is private; fully descriptor-relative, no-follow access is not implemented.
+Normal failures clean up the private stage; process termination may leave a hidden
+staging directory. Shared `paths.rs` directory publication is not changed.
+
+Internal package directory identities still lack no-clobber guarantees. File
+publication, job storage, and audit do not form one transaction. Those are a
+separate #47 UUID/job-transaction slice; an external collision on a fresh request
+may leave a completed internal package/job that can be retried elsewhere.
 
 Nested SIE creation still honors saved export defaults.
 `security-privacy` owns these gaps, and `local-sqlite` retains the transaction requirement.

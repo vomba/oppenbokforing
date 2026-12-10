@@ -58,8 +58,10 @@ The restrictive timing policy permits only stored `invoice_method` for the old
 invoice-timed posting, credit, settlement and VAT/year-end approval routes. Immutable
 cash-issued identity also denies those routes despite an external profile edit.
 The separate bounded cash issue/receipt authority belongs to `invoice-lifecycle`,
-not to a favorable profile selection. Missing profiles fail closed. A rejection identifies `accountingMethod` and explains the
-unsupported timing/remediation boundary rather than substituting another method.
+not to a favorable profile selection. Missing profiles fail closed. A rejection
+identifies `accountingMethod` and carries a stable validation detail for missing
+method, unsupported timing or a frozen method. Desktop posting, approval and
+profile-save workflows present the matching Swedish or English guidance.
 The posting/approval transaction rechecks the policy; preflight is guidance only.
 
 Completed-result replays and existing-result recovery remain available without

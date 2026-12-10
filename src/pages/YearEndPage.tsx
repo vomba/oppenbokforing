@@ -203,7 +203,7 @@ export function YearEndPage() {
       setReadiness(nextReadiness)
       setStatus(t(locale, "yearEnd.approveDone"))
     } catch (error) {
-      setStatus(appErrorMessage(error, t(locale, "yearEnd.approveFailed")))
+      setStatus(appErrorMessage(error, t(locale, "yearEnd.approveFailed"), locale))
     } finally {
       setBusy(false)
     }

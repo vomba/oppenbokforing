@@ -122,7 +122,7 @@ beforeEach(async () => {
 })
 
 describe("OnboardingPage", () => {
-  it.each([true, false])(
+  it.each([true, false, "method-blocked"] as const)(
     "registered F-skatt with zero salary navigates only when saved compliance passes (%s)",
     async (passed) => {
       const user = userEvent.setup()
@@ -159,18 +159,31 @@ describe("OnboardingPage", () => {
       vi.mocked(commands.taxProfileGetCurrent).mockResolvedValue(tax)
       vi.mocked(commands.vatProfileGetCurrent).mockResolvedValue(vat)
       vi.mocked(commands.complianceProfileCheck).mockResolvedValueOnce(compliance)
-      vi.mocked(commands.onboardingProfilesSave).mockResolvedValueOnce({
-        business,
-        tax,
-        vat,
-        compliance: { ...compliance, passed },
-      })
+      if (passed === "method-blocked") {
+        vi.mocked(commands.onboardingProfilesSave).mockRejectedValueOnce({
+          code: "validation_error",
+          message: "English method diagnostic",
+          details: [{ code: "accounting_method_posting_frozen", field: "accountingMethod", message: "Invalid value" }],
+        })
+      } else {
+        vi.mocked(commands.onboardingProfilesSave).mockResolvedValueOnce({
+          business,
+          tax,
+          vat,
+          compliance: { ...compliance, passed },
+        })
+      }
 
       renderOnboarding()
       await waitFor(() => expect(screen.getByRole("button", { name: "Granska" })).toBeEnabled())
       await user.click(screen.getByRole("button", { name: "Granska" }))
       await waitFor(() => expect(screen.getByRole("button", { name: "Spara ändringar" })).toBeEnabled())
       await user.click(screen.getByRole("button", { name: "Spara ändringar" }))
+      if (passed === "method-blocked") {
+        expect(await screen.findByText(/Bokföringsmetoden kan inte ändras i vanliga inställningar/)).toBeInTheDocument()
+        expect(navigate).not.toHaveBeenCalled()
+        return
+      }
       await waitFor(() => {
         expect(screen.getByText(passed
           ? "Profiler sparade. Kontroller godkända."

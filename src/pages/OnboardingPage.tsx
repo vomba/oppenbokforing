@@ -16,7 +16,7 @@ import {
   type RuleVersionSummary,
 } from "../lib/commands"
 import type { ComplianceProfileCheckResult } from "../lib/bindings"
-import { humanAppError } from "../lib/errorPresentation"
+import { presentAppError } from "../lib/errorPresentation"
 import { loadOptionalProfile } from "../lib/profileLoad"
 import { parseSekToMinorUnits } from "../lib/money"
 import {
@@ -154,8 +154,7 @@ export function OnboardingPage() {
       })
       setLocale(nextLocale)
     } catch (error) {
-      const message = humanAppError(error, "onboarding.status.localeFailed")
-      setStatus(typeof message === "string" ? message : t(locale, message))
+      setStatus(presentAppError(error, t(locale, "onboarding.status.localeFailed"), locale))
     } finally {
       setLocaleBusy(false)
     }
@@ -267,8 +266,7 @@ export function OnboardingPage() {
         setStatus(t(locale, "onboarding.status.savedReview"))
       }
     } catch (error) {
-      const message = humanAppError(error, "onboarding.status.saveFailed")
-      setStatus(typeof message === "string" ? message : t(locale, message))
+      setStatus(presentAppError(error, t(locale, "onboarding.status.saveFailed"), locale))
     } finally {
       setBusy(false)
     }

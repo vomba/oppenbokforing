@@ -311,9 +311,9 @@ where
     .fetch_one(executor)
     .await?;
     if cash {
-        return Err(AppError::validation(
+        return Err(crate::profiles::method_error(
             "Issued cash identity cannot use invoice-timed settlement or credits",
-            "accountingMethod",
+            "cash_timing_unsupported",
         ));
     }
     Ok(())

@@ -36,6 +36,7 @@ const workspace = {
   dataDir: "/tmp/data",
   databasePath: "/tmp/workspace.sqlite",
 }
+let activeWorkspace = workspace
 
 vi.mock("../context/WorkspaceContext", async () => {
   const actual = await vi.importActual<typeof import("../context/WorkspaceContext")>(
@@ -44,7 +45,7 @@ vi.mock("../context/WorkspaceContext", async () => {
   return {
     ...actual,
     useWorkspace: () => ({
-      workspace,
+      workspace: activeWorkspace,
       setWorkspace: vi.fn(),
     }),
   }
@@ -82,20 +83,25 @@ vi.mock("../lib/commands", () => ({
   }),
 }))
 
-function renderOnboarding() {
-  return render(
+function OnboardingTestApp() {
+  return (
     <MemoryRouter>
       <WorkspaceProvider>
         <LocaleProvider initialLocale="sv">
           <OnboardingPage />
         </LocaleProvider>
       </WorkspaceProvider>
-    </MemoryRouter>,
+    </MemoryRouter>
   )
+}
+
+function renderOnboarding() {
+  return render(<OnboardingTestApp />)
 }
 
 afterEach(() => {
   cleanup()
+  activeWorkspace = workspace
 })
 
 beforeEach(async () => {
@@ -202,6 +208,29 @@ describe("OnboardingPage", () => {
     })
     expect(screen.getByRole("button", { name: "Moms" })).toBeDisabled()
     expect(screen.getByRole("button", { name: "Granska" })).toBeDisabled()
+  })
+
+  it.each(["Skatt", "Moms"])("disables visible %s fields while switching workspaces", async (step) => {
+    const user = userEvent.setup()
+    const commands = await import("../lib/commands")
+    const view = renderOnboarding()
+    const company = await screen.findByRole("textbox", { name: "Företagsnamn på fakturor" })
+    await waitFor(() => expect(company).toBeEnabled())
+    await user.clear(company)
+    await user.type(company, "Testfirma AB")
+    await user.type(screen.getByRole("textbox", { name: "Ägarens namn" }), "Test Ägare")
+    await user.click(screen.getByRole("button", { name: step }))
+    const selectors = screen.getAllByRole("combobox").filter((field) =>
+      field.getAttribute("aria-label") !== "Språk",
+    )
+    expect(selectors.length).toBeGreaterThan(0)
+    for (const field of selectors) expect(field).toBeEnabled()
+
+    vi.mocked(commands.businessProfileGetCurrent).mockImplementationOnce(() => new Promise(() => {}))
+    activeWorkspace = { ...workspace, id: "ws-2", name: "Annan testfirma" }
+    view.rerender(<OnboardingTestApp />)
+
+    for (const field of selectors) expect(field).toBeDisabled()
   })
 
   it("loads saved profiles when editing business details", async () => {

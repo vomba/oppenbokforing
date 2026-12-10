@@ -221,6 +221,157 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn fresh_identity_does_not_overwrite_old_deterministic_directory() {
+    let fixture = Fixture::new().await;
+    let suffix = &digest(input().idempotency_key.as_bytes())[..8];
+    let old = fixture
+        .exports
+        .join(format!("accountant-packages/2026-{suffix}"));
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("ledger.sie"), b"previous handoff must survive").unwrap();
+    let before = tree_state(&old);
+    let created = fixture.create().await.unwrap();
+    assert_eq!(
+        tree_state(&old),
+        before,
+        "never write into the old identity"
+    );
+    assert_ne!(
+        fixture.exports.join(created.package_path).parent().unwrap(),
+        old
+    );
+}
+
+#[tokio::test]
+async fn fresh_package_uses_saved_destination_without_standalone_sie_side_effects() {
+    let fixture = Fixture::new().await;
+    let destination = fixture._dir.path().join("saved-default");
+    sqlx::query("INSERT INTO workspace_settings (id,workspace_id,default_export_directory) VALUES (?1,?2,?3)")
+        .bind(Uuid::new_v4().to_string()).bind(&fixture.workspace)
+        .bind(destination.to_string_lossy().as_ref()).execute(&fixture.pool).await.unwrap();
+    let mut request = input();
+    // Package keys remain independent of standalone SIE keys, including long keys.
+    request.idempotency_key = "k".repeat(128);
+    // A standalone export with the formerly nested key must not affect packaging.
+    sqlx::query("INSERT INTO local_jobs (id,workspace_id,job_type,status,payload_json,idempotency_key) VALUES (?1,?2,'sie_export_create','succeeded','{}',?3)")
+        .bind(Uuid::new_v4().to_string()).bind(&fixture.workspace)
+        .bind(format!("{}-sie", request.idempotency_key)).execute(&fixture.pool).await.unwrap();
+    let created = accountant_package_export_create(&fixture.pool, &fixture.workspace, &request)
+        .await
+        .unwrap();
+    let manifest = Path::new(&created.package_path);
+    assert!(manifest.is_absolute() && manifest.is_file());
+    assert_eq!(
+        manifest.parent().unwrap().parent().unwrap(),
+        destination.canonicalize().unwrap()
+    );
+    let (job_id, payload): (String, String) = sqlx::query_as(
+        "SELECT id,payload_json FROM local_jobs WHERE job_type='accountant_package_export_create'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    Uuid::parse_str(&job_id).unwrap();
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        payload["packagePath"],
+        format!("accountant-packages/2026-{job_id}/manifest.json")
+    );
+    let local = fixture
+        .exports
+        .join(payload["packagePath"].as_str().unwrap());
+    assert_eq!(fs::read(&local).unwrap(), fs::read(manifest).unwrap());
+    assert!(
+        !fixture.exports.join("sie").exists(),
+        "no standalone SIE files"
+    );
+    let standalone_jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM local_jobs WHERE job_type='sie_export_create'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        standalone_jobs, 1,
+        "do not touch the unrelated standalone job"
+    );
+    let files: Vec<_> = fs::read_dir(&destination).unwrap().collect();
+    assert_eq!(files.len(), 1, "only the package is externally published");
+    let audit: (String, String) = sqlx::query_as("SELECT resource_id,metadata_json FROM audit_events WHERE action='accountant_package_export_create'")
+        .fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!(audit.0, job_id);
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit.1).unwrap()["packagePath"],
+        payload["packagePath"]
+    );
+    let evidence: Value = serde_json::from_slice(
+        &fs::read(local.parent().unwrap().join("evidence-index.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence["sieExportPath"], "ledger.sie");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_package_rejects_a_symlinked_internal_publication_root() {
+    let fixture = Fixture::new().await;
+    let unrelated = fixture._dir.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    std::os::unix::fs::symlink(&unrelated, fixture.exports.join("accountant-packages")).unwrap();
+    let before = fixture.durable_state().await;
+    assert!(fixture.create().await.is_err());
+    assert_eq!(fixture.durable_state().await, before);
+    assert_eq!(fs::read_dir(unrelated).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn one_completed_package_and_audit_win_concurrent_same_key_requests() {
+    let fixture = Fixture::new().await;
+    let other = connect_workspace(&fixture._dir.path().join("workspace.sqlite"))
+        .await
+        .unwrap();
+    let request = input();
+    let (a, b) = tokio::join!(
+        fixture.create(),
+        accountant_package_export_create(&other, &fixture.workspace, &request),
+    );
+    assert_eq!(a.unwrap().package_path, b.unwrap().package_path);
+    other.close().await;
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM local_jobs WHERE job_type='accountant_package_export_create'),
+                (SELECT count(*) FROM audit_events WHERE action='accountant_package_export_create')",
+    ).fetch_one(&fixture.pool).await.unwrap();
+    assert_eq!(counts, (1, 1));
+    assert_eq!(
+        fs::read_dir(fixture.exports.join("accountant-packages"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn audit_failure_rolls_back_job_and_cleans_stage_before_publication() {
+    let fixture = Fixture::new().await;
+    sqlx::query("CREATE TRIGGER reject_accountant_audit BEFORE INSERT ON audit_events WHEN NEW.action='accountant_package_export_create' BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END")
+        .execute(&fixture.pool).await.unwrap();
+    let before = fixture.durable_state().await;
+    assert!(fixture.create().await.is_err());
+    assert_eq!(
+        fixture.durable_state().await,
+        before,
+        "no job without its audit"
+    );
+    assert_eq!(
+        fs::read_dir(fixture.exports.join("accountant-packages"))
+            .unwrap()
+            .count(),
+        0,
+        "no final package or stage on ordinary failure"
+    );
+    assert!(!fixture.exports.join("sie").exists());
+}
+
 // Exercise the public API, not the directory-copy helper. An empty directory is
 // still somebody else's destination and must not be replaced by rename().
 #[tokio::test]
@@ -234,14 +385,20 @@ async fn external_publication_preserves_preexisting_differing_files() {
 }
 
 async fn assert_external_collision_preserved(with_files: bool) {
-    for replay in [false, true] {
+    for legacy in [false, true] {
         let fixture = Fixture::new().await;
-        if replay {
-            fixture.create().await.unwrap();
-        }
+        let original = if legacy {
+            fixture.seed_legacy().await
+        } else {
+            fixture.create().await.unwrap()
+        };
         let destination = fixture._dir.path().join("handoff");
-        let suffix = &digest(input().idempotency_key.as_bytes())[..8];
-        let package = destination.join(format!("2026-{suffix}"));
+        let name = Path::new(&original.package_path)
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap();
+        let package = destination.join(name);
         fs::create_dir_all(&package).unwrap();
         if with_files {
             fs::write(package.join("ledger.sie"), b"older accountant handoff").unwrap();
@@ -262,9 +419,7 @@ async fn assert_external_collision_preserved(with_files: bool) {
             before,
             "preserve bytes, types and mtimes, with no staging debris"
         );
-        if replay {
-            assert_eq!(fixture.durable_state().await, db_before);
-        }
+        assert_eq!(fixture.durable_state().await, db_before);
     }
 }
 

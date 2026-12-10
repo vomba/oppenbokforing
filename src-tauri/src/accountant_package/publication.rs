@@ -15,7 +15,7 @@ use crate::error::AppError;
 
 // A destination is replayable only when it has exactly the verified contract.
 // In particular, never adopt an otherwise identical tree containing extra files.
-fn verify_exact_directory(
+pub(super) fn verify_exact_directory(
     root: &Path,
     manifest: &AccountantPackageManifest,
 ) -> Result<(), AppError> {
@@ -116,7 +116,7 @@ fn is_collision(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+pub(super) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
@@ -204,7 +204,7 @@ mod tests {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
+pub(super) fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Atomic no-replace accountant package publication is unsupported on this platform",

@@ -336,6 +336,22 @@ async fn load_sie_data(
     })
 }
 
+/// Render package-local ledger bytes from the same SQLite snapshot used by SIE.
+/// No standalone export job, file, settings lookup, or external publication.
+pub(crate) async fn render_workspace_ledger(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    fiscal_year: i32,
+) -> Result<String, AppError> {
+    let data = load_sie_data(pool, workspace_id, fiscal_year).await?;
+    Ok(render_sie_type4(
+        &data.company_name,
+        &data.fiscal_year_dates,
+        &data.accounts,
+        &data.vouchers,
+    ))
+}
+
 fn idempotency_fiscal_year_mismatch() -> AppError {
     AppError::validation(
         "Idempotency key was already used for a different fiscal year",

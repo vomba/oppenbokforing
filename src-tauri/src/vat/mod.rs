@@ -1288,6 +1288,18 @@ async fn persist_approval_replay_tx(
     Ok(())
 }
 
+// The repository has reviewed recognition cases, but no independently approved
+// preparation case. Do not let active rule metadata or a matching review
+// snapshot serve as a substitute for that evidence.
+fn require_vat_preparation_coverage() -> Result<(), AppError> {
+    Err(AppError {
+        code: "vat_preparation_unsupported".into(),
+        message: "New VAT approval requires independently validated preparation coverage".into(),
+        details: None,
+        unique_violation: false,
+    })
+}
+
 pub async fn vat_return_approve(
     pool: &SqlitePool,
     workspace_id: &str,
@@ -1352,6 +1364,22 @@ pub async fn vat_return_approve(
         return Err(review::stale_review());
     }
     review::validate(&mut tx, workspace_id, &input.vat_return_id, &input.reviewed_revision, &summary.boxes).await?;
+    require_vat_preparation_coverage()?;
+    persist_new_approval_tx(&mut tx, workspace_id, &fiscal_period_id, input, idempotency_key).await?;
+    let summary = load_vat_return_summary_tx(&mut tx, workspace_id, &input.vat_return_id).await?;
+    tx.commit().await?;
+    Ok(summary)
+}
+
+// Storage mechanics only. The public transaction must validate reviewed
+// snapshot and preparation eligibility before invoking this private writer.
+async fn persist_new_approval_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    workspace_id: &str,
+    fiscal_period_id: &str,
+    input: &VatReturnApproveInput,
+    idempotency_key: &str,
+) -> Result<(), AppError> {
     let updated = sqlx::query(
         r#"
         UPDATE vat_returns
@@ -1360,11 +1388,10 @@ pub async fn vat_return_approve(
         "#,
     )
     .bind(&input.vat_return_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     if updated.rows_affected() == 0 {
-        tx.rollback().await?;
         return Err(AppError::validation(
             "VAT return is not in draft status",
             "vatReturnId",
@@ -1378,17 +1405,17 @@ pub async fn vat_return_approve(
         WHERE id = ?1 AND status = 'open'
         "#,
     )
-    .bind(&fiscal_period_id)
-    .execute(&mut *tx)
+    .bind(fiscal_period_id)
+    .execute(&mut **tx)
     .await?;
     if locked.rows_affected() != 1 {
         return Err(AppError::locked_period("Fiscal period is already locked"));
     }
 
-    persist_approval_replay_tx(&mut tx, workspace_id, input, idempotency_key).await?;
+    persist_approval_replay_tx(tx, workspace_id, input, idempotency_key).await?;
 
     record_event_tx(
-        &mut *tx,
+        &mut **tx,
         workspace_id,
         "vat_return_approved",
         "vat_return",
@@ -1397,10 +1424,11 @@ pub async fn vat_return_approve(
     )
     .await?;
 
-    let summary = load_vat_return_summary_tx(&mut tx, workspace_id, &input.vat_return_id).await?;
-    tx.commit().await?;
-    Ok(summary)
+    Ok(())
 }
+
+#[cfg(test)]
+mod approval_storage_tests;
 
 pub async fn vat_return_export(
     pool: &SqlitePool,

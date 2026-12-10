@@ -102,6 +102,22 @@ async fn use_annual_invoice_case(pool: &sqlx::SqlitePool, workspace: &str) {
     .expect("annual no-EU invoice-method case");
 }
 
+// Capture approval-owned state so rejected attempts and historical replays cannot
+// silently change the reviewed boxes, period locks, audit or replay records.
+async fn approval_rows(pool: &sqlx::SqlitePool) -> Vec<String> {
+    let mut state = Vec::new();
+    for query in [
+        "SELECT json_group_array(json_object('id',id,'status',status,'revision',review_revision,'snapshot',review_snapshot_json,'hash',review_snapshot_hash,'approved',approved_at,'export',export_path)) FROM (SELECT * FROM vat_returns ORDER BY id)",
+        "SELECT json_group_array(json_object('id',id,'return',vat_return_id,'box',box_code,'amount',amount_minor,'hash',source_query_hash)) FROM (SELECT * FROM vat_return_boxes ORDER BY id)",
+        "SELECT json_group_array(json_object('id',id,'status',status)) FROM (SELECT * FROM fiscal_periods ORDER BY id)",
+        "SELECT json_group_array(json_object('id',id,'metadata',metadata_json)) FROM (SELECT * FROM audit_events ORDER BY id)",
+        "SELECT json_group_array(json_object('id',id,'payload',payload_json,'key',idempotency_key)) FROM (SELECT * FROM local_jobs ORDER BY id)",
+    ] {
+        state.push(sqlx::query_scalar(query).fetch_one(pool).await.unwrap());
+    }
+    state
+}
+
 #[tokio::test]
 async fn m4_vat_registered_zero_period_fixture() {
     let dir = tempdir().expect("tempdir");
@@ -126,7 +142,9 @@ async fn m4_vat_registered_zero_period_fixture() {
     assert_eq!(expected["box49AmountMinor"].as_i64(), Some(draft.box49_amount_minor));
     assert_eq!(draft.box49_amount_minor, 0);
 
-    let approved = vat::vat_return_approve(
+    // The golden arithmetic fixture is not preparation evidence, even for zero.
+    let before = approval_rows(&pool).await;
+    let error = vat::vat_return_approve(
         &pool,
         &workspace_id,
         &VatReturnApproveInput {
@@ -136,10 +154,10 @@ async fn m4_vat_registered_zero_period_fixture() {
         },
     )
     .await
-    .expect("approve");
+    .expect_err("zero return still requires independently validated preparation");
 
-    assert_eq!(approved.status, "approved");
-    assert_eq!(expected["canApproveVatReturn"].as_bool(), Some(true));
+    assert_eq!(error.code, "vat_preparation_unsupported");
+    assert_eq!(before, approval_rows(&pool).await);
 }
 
 #[tokio::test]
@@ -256,17 +274,15 @@ async fn m4_fiscal_period_lock_after_vat_fixture() {
     .await
     .expect("vat draft");
 
-    vat::vat_return_approve(
+    // Test consumers of a historical lock, not authority to approve a new return.
+    crate::common::vat_history::seed_historical_vat_approval(
         &pool,
         &workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: vat_draft.review_revision.clone().expect("review revision"),
-            vat_return_id: vat_draft.id,
-            idempotency_key: "lock-q1-approve".to_string(),
-        },
+        &vat_draft,
+        "lock-q1-approve",
     )
     .await
-    .expect("approve");
+    .expect("historical VAT approval fixture");
 
     let locked = vat::period_is_locked(&pool, &workspace_id, "2026")
         .await
@@ -328,7 +344,7 @@ async fn m4_fiscal_period_lock_after_vat_fixture() {
 }
 
 #[tokio::test]
-async fn m4_vat_return_export_offline() {
+async fn m4_historical_vat_return_export_offline() {
     let dir = tempdir().expect("tempdir");
     let (pool, workspace_id, data_dir) = setup_workspace(&dir).await;
 
@@ -343,17 +359,15 @@ async fn m4_vat_return_export_offline() {
     .await
     .expect("draft");
 
-    let approved = vat::vat_return_approve(
+    // Export consumes retained history; this SQL fixture is not a new approval.
+    let approved = crate::common::vat_history::seed_historical_vat_approval(
         &pool,
         &workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: draft.review_revision.clone().expect("review revision"),
-            vat_return_id: draft.id.clone(),
-            idempotency_key: "export-approve".to_string(),
-        },
+        &draft,
+        "export-approve",
     )
     .await
-    .expect("approve");
+    .expect("historical VAT approval fixture");
 
     let exported = vat::vat_return_export(
         &pool,
@@ -501,7 +515,7 @@ async fn m4_cashflow_tax_reserve_includes_fa_skatt_salary() {
 }
 
 #[tokio::test]
-async fn m4_cashflow_overview_after_vat_approval() {
+async fn m4_cashflow_overview_after_historical_vat_approval() {
     let dir = tempdir().expect("tempdir");
     let (pool, workspace_id, _) = setup_workspace(&dir).await;
 
@@ -516,17 +530,15 @@ async fn m4_cashflow_overview_after_vat_approval() {
     .await
     .expect("draft");
 
-    vat::vat_return_approve(
+    // Cashflow consumes a retained approved return, not a fresh approval path.
+    crate::common::vat_history::seed_historical_vat_approval(
         &pool,
         &workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: draft.review_revision.clone().expect("review revision"),
-            vat_return_id: draft.id,
-            idempotency_key: "cashflow-approve".to_string(),
-        },
+        &draft,
+        "cashflow-approve",
     )
     .await
-    .expect("approve");
+    .expect("historical VAT approval fixture");
 
     let overview = cashflow::cashflow_overview_get(&pool, &workspace_id, 2026)
         .await
@@ -1014,7 +1026,17 @@ async fn m4_vat_approve_idempotency_rejects_different_return() {
     .await
     .expect("q2");
 
-    vat::vat_return_approve(
+    // Seed only the historical prerequisite; exercise the real replay API below.
+    let historical = crate::common::vat_history::seed_historical_vat_approval(
+        &pool,
+        &workspace_id,
+        &q1,
+        "shared-approve",
+    )
+    .await
+    .expect("historical Q1 approval fixture");
+    let before = approval_rows(&pool).await;
+    let replayed = vat::vat_return_approve(
         &pool,
         &workspace_id,
         &VatReturnApproveInput {
@@ -1024,7 +1046,12 @@ async fn m4_vat_approve_idempotency_rejects_different_return() {
         },
     )
     .await
-    .expect("approve q1");
+    .expect("historical approval replays without new preparation authority");
+    assert_eq!(
+        serde_json::to_value(&replayed).unwrap(),
+        serde_json::to_value(&historical).unwrap()
+    );
+    assert_eq!(before, approval_rows(&pool).await);
 
     let err = vat::vat_return_approve(
         &pool,
@@ -1039,6 +1066,8 @@ async fn m4_vat_approve_idempotency_rejects_different_return() {
     .expect_err("same key different return");
 
     assert_eq!(err.code, "validation_error");
+    assert!(err.message.contains("different VAT return or review revision"));
+    assert_eq!(before, approval_rows(&pool).await);
 }
 
 #[tokio::test]
@@ -1104,19 +1133,6 @@ async fn m4_vat_approve_rejects_stale_review_after_late_posting() {
     .await
     .expect("issue");
 
-    async fn approval_rows(pool: &sqlx::SqlitePool) -> Vec<String> {
-        let mut state = Vec::new();
-        for query in [
-            "SELECT json_group_array(json_object('id',id,'status',status,'revision',review_revision,'snapshot',review_snapshot_json,'hash',review_snapshot_hash,'approved',approved_at,'export',export_path)) FROM (SELECT * FROM vat_returns ORDER BY id)",
-            "SELECT json_group_array(json_object('id',id,'return',vat_return_id,'box',box_code,'amount',amount_minor,'hash',source_query_hash)) FROM (SELECT * FROM vat_return_boxes ORDER BY id)",
-            "SELECT json_group_array(json_object('id',id,'status',status)) FROM (SELECT * FROM fiscal_periods ORDER BY id)",
-            "SELECT json_group_array(json_object('id',id,'metadata',metadata_json)) FROM (SELECT * FROM audit_events ORDER BY id)",
-            "SELECT json_group_array(json_object('id',id,'payload',payload_json,'key',idempotency_key)) FROM (SELECT * FROM local_jobs ORDER BY id)",
-        ] {
-            state.push(sqlx::query_scalar(query).fetch_one(pool).await.unwrap());
-        }
-        state
-    }
     let before = approval_rows(&pool).await;
     let error = vat::vat_return_approve(
         &pool,
@@ -1166,7 +1182,10 @@ async fn m4_vat_approve_rejects_stale_review_after_late_posting() {
     assert_eq!(fresh.id, draft.id);
     assert_ne!(fresh.review_revision, draft.review_revision);
     assert_eq!(fresh.box49_amount_minor, 2_000);
-    let approved = vat::vat_return_approve(
+    // A fresh review fixes staleness, not missing preparation validation.
+    // Do not seed history here: this is a real new-approval rejection test.
+    let before_fresh_approval = approval_rows(&pool).await;
+    let error = vat::vat_return_approve(
         &pool,
         &workspace_id,
         &VatReturnApproveInput {
@@ -1179,11 +1198,21 @@ async fn m4_vat_approve_rejects_stale_review_after_late_posting() {
         },
     )
     .await
-    .expect("freshly reviewed late posting can be approved");
-    assert_eq!(approved.status, "approved");
-    assert_eq!(approved.review_revision, fresh.review_revision);
+    .expect_err("fresh review still needs independently validated preparation");
+    assert_eq!(error.code, "vat_preparation_unsupported");
+    assert_eq!(before_fresh_approval, approval_rows(&pool).await);
+    let retained = vat::vat_return_get(
+        &pool,
+        &workspace_id,
+        &vat::VatReturnGetInput {
+            vat_return_id: fresh.id.clone(),
+        },
+    )
+    .await
+    .expect("fresh draft retained after unsupported approval");
+    assert_eq!(retained.status, "draft");
     assert_eq!(
-        serde_json::to_value(&approved.boxes).unwrap(),
-        serde_json::to_value(&fresh.boxes).unwrap()
+        serde_json::to_value(&retained).unwrap(),
+        serde_json::to_value(&fresh).unwrap()
     );
 }

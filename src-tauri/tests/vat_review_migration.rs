@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use tempfile::tempdir;
 
 #[tokio::test]
-async fn forward_migration_preserves_seeded_history_and_legacy_drafts_require_fresh_review() {
+async fn forward_migration_preserves_history_and_reviewed_drafts_still_require_preparation_coverage() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("legacy.sqlite");
     let prior = SqlitePool::connect_with(
@@ -88,9 +88,14 @@ async fn forward_migration_preserves_seeded_history_and_legacy_drafts_require_fr
     assert_eq!(approved.status, "approved");
     assert_eq!(approved.box49_amount_minor, 1234);
     assert_eq!(approved.review_revision, None);
-    let before: (String, String, String) = sqlx::query_as(
-        "SELECT (SELECT metadata_json FROM audit_events WHERE id='legacy-audit'), (SELECT payload_json FROM local_jobs WHERE id='legacy-replay'), (SELECT status FROM fiscal_periods WHERE id='fp-w-2026-Q2')"
+    let before: (String, String, String, String, String, String) = sqlx::query_as(
+        "SELECT (SELECT metadata_json FROM audit_events WHERE id='legacy-audit'), (SELECT payload_json FROM local_jobs WHERE id='legacy-replay'), (SELECT status FROM fiscal_periods WHERE id='fp-w-2026-Q2'), (SELECT approved_at FROM vat_returns WHERE id='legacy-approved'), (SELECT id FROM vat_return_boxes WHERE vat_return_id='legacy-approved'), (SELECT source_query_hash FROM vat_return_boxes WHERE vat_return_id='legacy-approved')"
     ).fetch_one(&pool).await.unwrap();
+    assert_eq!(before, (
+        "{\"legacy\":true}".into(),
+        "{\"vatReturnId\":\"legacy-approved\"}".into(),
+        "locked".into(), "2026-07-01".into(), "legacy-approved".into(), "legacy-query".into(),
+    ));
     let error = vat::vat_return_approve(
         &pool,
         "w",
@@ -127,8 +132,8 @@ async fn forward_migration_preserves_seeded_history_and_legacy_drafts_require_fr
     let counts: (i64, i64, String) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM audit_events), (SELECT COUNT(*) FROM local_jobs), (SELECT status FROM fiscal_periods WHERE id='legacy-period-q1')")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(counts, (1, 1, "open".into()));
-    let after: (String, String, String) = sqlx::query_as(
-        "SELECT (SELECT metadata_json FROM audit_events WHERE id='legacy-audit'), (SELECT payload_json FROM local_jobs WHERE id='legacy-replay'), (SELECT status FROM fiscal_periods WHERE id='fp-w-2026-Q2')"
+    let after: (String, String, String, String, String, String) = sqlx::query_as(
+        "SELECT (SELECT metadata_json FROM audit_events WHERE id='legacy-audit'), (SELECT payload_json FROM local_jobs WHERE id='legacy-replay'), (SELECT status FROM fiscal_periods WHERE id='fp-w-2026-Q2'), (SELECT approved_at FROM vat_returns WHERE id='legacy-approved'), (SELECT id FROM vat_return_boxes WHERE vat_return_id='legacy-approved'), (SELECT source_query_hash FROM vat_return_boxes WHERE vat_return_id='legacy-approved')"
     ).fetch_one(&pool).await.unwrap();
     assert_eq!(before, after);
 
@@ -158,17 +163,43 @@ async fn forward_migration_preserves_seeded_history_and_legacy_drafts_require_fr
     .unwrap();
     assert_eq!(regenerated.id, "legacy-draft");
     assert!(regenerated.review_revision.is_some());
-    vat::vat_return_approve(
+    let review_before: (String, String, String) = sqlx::query_as(
+        "SELECT review_revision, review_snapshot_json, review_snapshot_hash FROM vat_returns WHERE id='legacy-draft'",
+    ).fetch_one(&pool).await.unwrap();
+    let effects_before: (i64, i64, String, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM audit_events), (SELECT COUNT(*) FROM local_jobs), (SELECT status FROM fiscal_periods WHERE id='legacy-period-q1'), (SELECT approved_at FROM vat_returns WHERE id='legacy-draft')",
+    ).fetch_one(&pool).await.unwrap();
+    let error = vat::vat_return_approve(
         &pool,
         "w",
         &VatReturnApproveInput {
-            vat_return_id: regenerated.id,
-            reviewed_revision: regenerated.review_revision.unwrap(),
+            vat_return_id: regenerated.id.clone(),
+            reviewed_revision: regenerated.review_revision.clone().unwrap(),
             idempotency_key: "fresh-review".into(),
         },
     )
     .await
-    .unwrap();
+    .expect_err("fresh review is not independently validated preparation coverage");
+    assert_eq!(error.code, "vat_preparation_unsupported");
+    assert_eq!(error.message, "New VAT approval requires independently validated preparation coverage");
+    let rejected = vat::vat_return_get(&pool, "w", &VatReturnGetInput {
+        vat_return_id: regenerated.id.clone(),
+    }).await.unwrap();
+    assert_eq!(serde_json::to_value(&regenerated).unwrap(), serde_json::to_value(rejected).unwrap());
+    let review_after: (String, String, String) = sqlx::query_as(
+        "SELECT review_revision, review_snapshot_json, review_snapshot_hash FROM vat_returns WHERE id='legacy-draft'",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(review_before, review_after);
+    let effects_after: (i64, i64, String, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM audit_events), (SELECT COUNT(*) FROM local_jobs), (SELECT status FROM fiscal_periods WHERE id='legacy-period-q1'), (SELECT approved_at FROM vat_returns WHERE id='legacy-draft')",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(effects_before.2, "open");
+    assert_eq!(effects_before.3, None);
+    assert_eq!(effects_before, effects_after);
+    let history_after: (String, String, String, String, String, String) = sqlx::query_as(
+        "SELECT (SELECT metadata_json FROM audit_events WHERE id='legacy-audit'), (SELECT payload_json FROM local_jobs WHERE id='legacy-replay'), (SELECT status FROM fiscal_periods WHERE id='fp-w-2026-Q2'), (SELECT approved_at FROM vat_returns WHERE id='legacy-approved'), (SELECT id FROM vat_return_boxes WHERE vat_return_id='legacy-approved'), (SELECT source_query_hash FROM vat_return_boxes WHERE vat_return_id='legacy-approved')"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(before, history_after);
     let history = vat::vat_return_get(
         &pool,
         "w",

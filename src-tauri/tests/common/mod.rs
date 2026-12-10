@@ -1,5 +1,7 @@
 //! Test boundaries: reviewed live issuance versus explicit pre-gate history.
 
+pub mod vat_history;
+
 use oppenbokforing_desktop_lib::{
     error::AppError,
     invoicing::{

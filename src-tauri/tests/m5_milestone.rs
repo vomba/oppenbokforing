@@ -1,10 +1,12 @@
+pub mod common;
+
 use oppenbokforing_desktop_lib::{
     audit::record_event,
     db::connect_workspace,
     expenses::{self, ExpensePostInput},
     profiles::{self, TaxProfileSaveInput, VatProfileSaveInput},
     state::load_golden_scenario,
-    vat::{self, VatReturnApproveInput, VatReturnDraftCreateInput},
+    vat::{self, VatReturnDraftCreateInput},
     workspace::ensure_workspace_ready,
     year_end::{self, YearEndPackageApproveInput, YearEndPackageCreateInput},
 };
@@ -71,7 +73,7 @@ async fn setup_workspace(
     (pool, workspace_id)
 }
 
-async fn approve_vat_year(pool: &sqlx::SqlitePool, workspace_id: &str, fiscal_year: i32) {
+async fn seed_historical_vat_year(pool: &sqlx::SqlitePool, workspace_id: &str, fiscal_year: i32) {
     let draft = vat::vat_return_draft_create(
         pool,
         workspace_id,
@@ -83,17 +85,14 @@ async fn approve_vat_year(pool: &sqlx::SqlitePool, workspace_id: &str, fiscal_ye
     .await
     .expect("vat draft for year-end tests");
 
-    vat::vat_return_approve(
+    common::vat_history::seed_historical_vat_approval(
         pool,
         workspace_id,
-        &VatReturnApproveInput {
-            reviewed_revision: draft.review_revision.clone().expect("review revision"),
-            vat_return_id: draft.id,
-            idempotency_key: format!("m5-vat-approve-{fiscal_year}"),
-        },
+        &draft,
+        &format!("m5-historical-vat-approval-{fiscal_year}"),
     )
     .await
-    .expect("vat approve for year-end tests");
+    .expect("historical approved VAT for year-end tests");
 }
 
 async fn setup_workspace_with_vat_filed(
@@ -102,7 +101,7 @@ async fn setup_workspace_with_vat_filed(
     fiscal_year: i32,
 ) -> (sqlx::SqlitePool, String) {
     let (pool, workspace_id) = setup_workspace(dir, tax_status).await;
-    approve_vat_year(&pool, &workspace_id, fiscal_year).await;
+    seed_historical_vat_year(&pool, &workspace_id, fiscal_year).await;
     (pool, workspace_id)
 }
 

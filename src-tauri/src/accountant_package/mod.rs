@@ -315,57 +315,140 @@ fn package_suffix_from_key(idempotency_key: &str) -> String {
         .collect()
 }
 
-fn read_package_summary(
-    package_path: &str,
-    manifest_path: &Path,
-) -> Result<AccountantPackageExportSummary, AppError> {
-    let manifest_text = fs::read_to_string(manifest_path).map_err(AppError::from)?;
-    let manifest: AccountantPackageManifest =
-        serde_json::from_str(&manifest_text).map_err(|_| {
-            AppError::validation("Invalid accountant package manifest", "packagePath")
-        })?;
-    Ok(AccountantPackageExportSummary {
-        package_path: package_path.to_string(),
-        manifest,
-    })
-}
-
-async fn update_accountant_export_payload(
-    pool: &SqlitePool,
-    workspace_id: &str,
-    idempotency_key: &str,
-    fiscal_year: i32,
-    summary: &AccountantPackageExportSummary,
-) -> Result<(), AppError> {
-    let payload = serde_json::to_string(&IdempotentAccountantExportPayload {
-        fiscal_year,
-        package_path: summary.package_path.clone(),
-        manifest: summary.manifest.clone(),
-    })
-    .map_err(|e| AppError::internal(e.to_string()))?;
-
-    sqlx::query(
-        r#"
-        UPDATE local_jobs
-        SET payload_json = ?1
-        WHERE workspace_id = ?2 AND job_type = ?3 AND idempotency_key = ?4
-        "#,
+fn invalid_cached_package() -> AppError {
+    AppError::validation(
+        "Completed accountant package cannot be verified. Create a new accountant package.",
+        "packagePath",
     )
-    .bind(&payload)
-    .bind(workspace_id)
-    .bind(JOB_ACCOUNTANT_EXPORT)
-    .bind(idempotency_key)
-    .execute(pool)
-    .await?;
-
-    Ok(())
 }
 
-async fn ensure_accountant_package_files(
+// Check every component before opening a file: canonical containment alone would
+// accept symlinks to other files or directories within the export root.
+fn cached_regular_file(root: &Path, relative: &str) -> Result<PathBuf, AppError> {
+    if relative.contains('\\')
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(invalid_cached_package());
+    }
+    let path = safe_join_under(root, relative, "packagePath")?;
+    let mut probe = root.to_path_buf();
+    let mut parts = Path::new(relative).components().peekable();
+    while let Some(part) = parts.next() {
+        probe.push(part);
+        let kind = fs::symlink_metadata(&probe)?.file_type();
+        if kind.is_symlink()
+            || (parts.peek().is_some() && !kind.is_dir())
+            || (parts.peek().is_none() && !kind.is_file())
+        {
+            return Err(invalid_cached_package());
+        }
+    }
+    ensure_path_within_root(&path, root, "packagePath")?;
+    Ok(path)
+}
+
+fn verify_cached_package(
+    export_root: &Path,
+    workspace_id: &str,
+    cached: &IdempotentAccountantExportPayload,
+) -> Result<AccountantPackageExportSummary, AppError> {
+    let expected = &cached.manifest;
+    if expected.version != MANIFEST_VERSION
+        || expected.workspace_id != workspace_id
+        || expected.fiscal_year != cached.fiscal_year
+    {
+        return Err(invalid_cached_package());
+    }
+
+    // Preserve historical suffixes; do not derive a new location from today's
+    // writer or adopt an absolute/aliased path from the job payload.
+    let parts: Vec<_> = cached.package_path.split('/').collect();
+    let year_prefix = format!("{}-", cached.fiscal_year);
+    if parts.len() != 3
+        || parts[0] != "accountant-packages"
+        || !parts[1].starts_with(&year_prefix)
+        || parts[1].len() == year_prefix.len()
+        || parts[2] != "manifest.json"
+    {
+        return Err(invalid_cached_package());
+    }
+
+    let computed = hash_string(
+        &serde_json::json!({
+            "version": expected.version,
+            "workspaceId": expected.workspace_id,
+            "workspaceName": expected.workspace_name,
+            "fiscalYear": expected.fiscal_year,
+            "createdAt": expected.created_at,
+            "entries": expected.entries,
+        })
+        .to_string(),
+    );
+    if computed != expected.manifest_sha256 {
+        return Err(invalid_cached_package());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for entry in &expected.entries {
+        let expected_type = match entry.relative_path.as_str() {
+            "ledger.sie" => "sie",
+            "evidence-index.json" => "evidence_index",
+            "year-end-package.json" => "year_end",
+            _ => return Err(invalid_cached_package()),
+        };
+        if entry.entry_type != expected_type
+            || !seen.insert(entry.relative_path.as_str())
+        {
+            return Err(invalid_cached_package());
+        }
+    }
+    if !seen.contains("ledger.sie") || !seen.contains("evidence-index.json") {
+        return Err(invalid_cached_package());
+    }
+
+    let manifest_path = cached_regular_file(export_root, &cached.package_path)?;
+    if fs::metadata(&manifest_path)?.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid_cached_package());
+    }
+    let mut manifest_bytes = Vec::new();
+    fs::File::open(&manifest_path)?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid_cached_package());
+    }
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes).map_err(|_| invalid_cached_package())?;
+    let expected_value =
+        serde_json::to_value(expected).map_err(|e| AppError::internal(e.to_string()))?;
+    if on_disk != expected_value {
+        return Err(invalid_cached_package());
+    }
+
+    let package_root = manifest_path.parent().ok_or_else(invalid_cached_package)?;
+    for entry in &expected.entries {
+        let path = cached_regular_file(package_root, &entry.relative_path)?;
+        if fs::metadata(&path)?.len() != entry.bytes {
+            return Err(invalid_cached_package());
+        }
+        let (hash, bytes) = hash_file(&path, Some(entry.bytes))?;
+        if bytes != entry.bytes || hash != entry.sha256 {
+            return Err(invalid_cached_package());
+        }
+    }
+
+    Ok(AccountantPackageExportSummary {
+        package_path: cached.package_path.clone(),
+        manifest: expected.clone(),
+    })
+}
+
+async fn replay_accountant_package(
     pool: &SqlitePool,
     workspace_id: &str,
     input: &AccountantPackageExportCreateInput,
-    idempotency_key: &str,
     cached: &IdempotentAccountantExportPayload,
 ) -> Result<AccountantPackageExportSummary, AppError> {
     let (exports_path, database_path): (String, String) = sqlx::query_as(
@@ -377,51 +460,52 @@ async fn ensure_accountant_package_files(
     .fetch_one(pool)
     .await?;
 
-    let manifest_path =
-        resolve_package_path(&cached.package_path, &exports_path, &database_path)?;
-    if manifest_path.is_file() {
-        let summary = read_package_summary(&cached.package_path, &manifest_path)?;
-        return publish_accountant_summary(
-            pool,
-            workspace_id,
-            &exports_path,
-            &database_path,
-            summary,
-            input.export_directory.as_deref(),
-        )
-        .await;
-    }
+    // The shared resolver creates a missing exports directory. Cached replay
+    // must fail read-only instead, even when the entire exports tree is gone.
+    let verify_exports_path = exports_path.clone();
+    let verify_database_path = database_path.clone();
+    let verify_workspace_id = workspace_id.to_owned();
+    let cached = cached.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        if !fs::metadata(&verify_exports_path).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(invalid_cached_package());
+        }
+        let export_root = resolve_workspace_exports_dir(&verify_exports_path, &verify_database_path)
+            .map_err(|_| invalid_cached_package())?;
+        verify_cached_package(&export_root, &verify_workspace_id, &cached)
+            .map_err(|_| invalid_cached_package())
+    })
+    .await
+    .map_err(crate::error::redacted_internal_from)??;
 
-    let package_root = manifest_path
-        .parent()
-        .ok_or_else(|| AppError::validation("Invalid package path", "packagePath"))?;
-
-    let summary = write_accountant_package_files(
-        pool,
-        workspace_id,
-        input,
-        idempotency_key,
-        package_root,
-        &cached.package_path,
-    )
-    .await?;
-
-    update_accountant_export_payload(
-        pool,
-        workspace_id,
-        idempotency_key,
-        cached.fiscal_year,
-        &summary,
-    )
-    .await?;
-
+    // Unlike the general publication resolver, do not initialize settings while
+    // replaying an old handoff. Pass any existing destination as an override.
+    let destination = match input
+        .export_directory
+        .as_ref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(directory) => Some(directory.clone()),
+        None => {
+            let stored: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT default_export_directory FROM workspace_settings WHERE workspace_id = ?1",
+            )
+            .bind(workspace_id)
+            .fetch_optional(pool)
+            .await?;
+            stored.flatten().filter(|value| !value.trim().is_empty())
+        }
+    };
+    let Some(destination) = destination else {
+        return Ok(summary);
+    };
     publish_accountant_summary(
         pool,
         workspace_id,
         &exports_path,
         &database_path,
         summary,
-        input.export_directory.as_deref(),
+        Some(&destination),
     )
     .await
 }
@@ -484,14 +568,7 @@ pub async fn accountant_package_export_create(
         if cached.fiscal_year != input.fiscal_year {
             return Err(idempotency_fiscal_year_mismatch());
         }
-        return ensure_accountant_package_files(
-            pool,
-            workspace_id,
-            input,
-            &idempotency_key,
-            &cached,
-        )
-        .await;
+        return replay_accountant_package(pool, workspace_id, input, &cached).await;
     }
 
     let (exports_path, database_path): (String, String) = sqlx::query_as(
@@ -553,14 +630,7 @@ pub async fn accountant_package_export_create(
                 if cached.fiscal_year != input.fiscal_year {
                     return Err(idempotency_fiscal_year_mismatch());
                 }
-                return ensure_accountant_package_files(
-                    pool,
-                    workspace_id,
-                    input,
-                    &idempotency_key,
-                    &cached,
-                )
-                .await;
+                return replay_accountant_package(pool, workspace_id, input, &cached).await;
             }
             return Err(error.into());
         }

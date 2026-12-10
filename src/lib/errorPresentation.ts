@@ -24,6 +24,9 @@ export function presentAppError(error: unknown, fallback: string, locale?: Local
     return fallback
   }
   const appError = error as AppError
+  if (locale && appError.code === "vat_preparation_unsupported") {
+    return t(locale, "errors.vat.preparationUnsupported")
+  }
   const methodKey = methodErrorKey(appError)
   if (locale && methodKey) return t(locale, methodKey)
   if (appError.code === "internal_error" || appError.code === "storage_error") {

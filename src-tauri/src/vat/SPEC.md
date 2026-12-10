@@ -104,14 +104,17 @@ is a live reconstruction without a review revision, not a historical snapshot.
 Period shape follows the stored frequency. Returns cannot overlap, and profile
 frequency cannot change once returns exist.
 
-New approval enforces `business-profiles`' restrictive timing policy in the immediate
-transaction after completed-result replay and already-approved recovery, but before
-any new approval. It approves only the retained reviewed snapshot under the revision
-and source/configuration checks above, never recomputed boxes. Retrieval of an already
-approved result follows the policy's preservation exceptions. The separately
-validated full cash receipt path does not validate cash VAT-return preparation or
-approval. Cash-issued identity keeps approval blocked even if current profile
-method is externally changed; paid receipts and zero balances cannot waive it.
+New approval enforces `business-profiles`' restrictive timing policy and checks
+the retained reviewed revision and source/configuration in the immediate writer
+transaction. It then rejects new approvals because no preparation case has
+independently validated coverage. An active rule, recognized invoice or full cash
+receipt, or matching review does not supply that coverage. The rejection does
+not change rows, lock a period, record an approval, or bind an approval replay key.
+
+Draft generation and inspection remain available as provisional work. Completed
+replay and already-approved recovery still use retained history before the new
+gate; they do not reapprove, unlock, or recalculate it. Existing approved
+exports remain available.
 
 Posting guards reject dates in locked ranges. `rust-backend` records shared fiscal
 helpers and revenue reads. There is no standalone VAT repository.

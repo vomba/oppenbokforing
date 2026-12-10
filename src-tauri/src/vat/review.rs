@@ -45,7 +45,7 @@ pub(super) fn stale_review() -> AppError {
 }
 
 fn encode(snapshot: &Snapshot) -> Result<String, AppError> {
-    serde_json::to_string(snapshot).map_err(|e| AppError::internal(e.to_string()))
+    serde_json::to_string(snapshot).map_err(crate::error::redacted_internal_from)
 }
 
 fn hash(json: &str) -> String {
@@ -66,7 +66,7 @@ async fn rows(
         .fetch_all(&mut **tx)
         .await?
         .into_iter()
-        .map(|json| serde_json::from_str(&json).map_err(|e| AppError::internal(e.to_string())))
+        .map(|json| serde_json::from_str(&json).map_err(crate::error::redacted_internal_from))
         .collect()
 }
 

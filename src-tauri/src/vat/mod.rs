@@ -848,7 +848,7 @@ async fn check_draft_idempotency(
         return Ok(None);
     };
     let parsed: IdempotentVatReturnPayload =
-        serde_json::from_str(&json).map_err(|e| AppError::internal(e.to_string()))?;
+        serde_json::from_str(&json).map_err(crate::error::redacted_internal_from)?;
     Ok(Some(parsed))
 }
 
@@ -1022,7 +1022,7 @@ pub async fn vat_return_draft_create(
         review_revision: Some(review_revision.clone()),
     };
     let payload_json =
-        serde_json::to_string(&payload).map_err(|e| AppError::internal(e.to_string()))?;
+        serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
 
     sqlx::query(
         r#"
@@ -1228,7 +1228,7 @@ async fn check_approve_idempotency(
         return Ok(None);
     };
     let parsed: IdempotentVatApprovePayload =
-        serde_json::from_str(&json).map_err(|e| AppError::internal(e.to_string()))?;
+        serde_json::from_str(&json).map_err(crate::error::redacted_internal_from)?;
     Ok(Some(parsed))
 }
 
@@ -1271,7 +1271,7 @@ async fn persist_approval_replay_tx(
         reviewed_revision: Some(input.reviewed_revision.clone()),
     };
     let payload_json =
-        serde_json::to_string(&payload).map_err(|e| AppError::internal(e.to_string()))?;
+        serde_json::to_string(&payload).map_err(crate::error::redacted_internal_from)?;
     sqlx::query(
         r#"
         INSERT INTO local_jobs (id, workspace_id, job_type, status, payload_json, idempotency_key)
@@ -1446,7 +1446,7 @@ pub async fn vat_return_export(
     });
     std::fs::write(
         &export_path,
-        serde_json::to_string_pretty(&export_json).map_err(|e| AppError::internal(e.to_string()))?,
+        serde_json::to_string_pretty(&export_json).map_err(crate::error::redacted_internal_from)?,
     )?;
 
     let rel_path = format!("vat-returns/{filename}");

@@ -10,9 +10,9 @@ use uuid::Uuid;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    audit::record_event,
+    audit::{record_event, record_event_tx},
     error::AppError,
-    sie::{self, SieExportCreateInput},
+    sie,
     workspace::{
         ensure_path_within_root, reject_path_traversal, resolve_workspace_exports_dir,
         safe_join_under,
@@ -189,20 +189,10 @@ async fn write_accountant_package_files(
     pool: &SqlitePool,
     workspace_id: &str,
     input: &AccountantPackageExportCreateInput,
-    idempotency_key: &str,
     package_root: &Path,
     rel_package_path: &str,
 ) -> Result<AccountantPackageExportSummary, AppError> {
-    let sie_summary = sie::sie_export_create(
-        pool,
-        workspace_id,
-        &SieExportCreateInput {
-            fiscal_year: input.fiscal_year,
-            idempotency_key: format!("{idempotency_key}-sie"),
-            export_directory: None,
-        },
-    )
-    .await?;
+    let ledger = sie::render_workspace_ledger(pool, workspace_id, input.fiscal_year).await?;
 
     let (workspace_name, exports_path, database_path): (String, String, String) = sqlx::query_as(
         r#"
@@ -214,13 +204,10 @@ async fn write_accountant_package_files(
     .await?;
 
     let export_root = resolve_workspace_exports_dir(&exports_path, &database_path)?;
-    fs::create_dir_all(package_root).map_err(AppError::from)?;
-
     let mut entries = Vec::new();
 
-    let sie_src = export_root.join(&sie_summary.export_path);
     let sie_dest = package_root.join("ledger.sie");
-    fs::copy(&sie_src, &sie_dest).map_err(AppError::from)?;
+    fs::write(&sie_dest, ledger).map_err(AppError::from)?;
     let (sie_hash, sie_bytes) = hash_file(&sie_dest, None)?;
     entries.push(AccountantPackageEntry {
         relative_path: "ledger.sie".to_string(),
@@ -258,7 +245,7 @@ async fn write_accountant_package_files(
         "workspaceId": workspace_id,
         "fiscalYear": input.fiscal_year,
         "generatedAt": Utc::now().to_rfc3339(),
-        "sieExportPath": sie_summary.export_path,
+        "sieExportPath": "ledger.sie",
         "entries": entries,
     });
     let evidence_path = package_root.join("evidence-index.json");
@@ -309,14 +296,6 @@ async fn write_accountant_package_files(
         package_path: rel_package_path.to_string(),
         manifest,
     })
-}
-
-fn package_suffix_from_key(idempotency_key: &str) -> String {
-    let digest = Sha256::digest(idempotency_key.as_bytes());
-    digest[..4]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn invalid_cached_package() -> AppError {
@@ -583,24 +562,41 @@ pub async fn accountant_package_export_create(
 
     let export_root = resolve_workspace_exports_dir(&exports_path, &database_path)?;
     let package_dir = export_root.join("accountant-packages");
-    fs::create_dir_all(&package_dir).map_err(AppError::from)?;
+    match fs::create_dir(&package_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    if !fs::symlink_metadata(&package_dir)?.file_type().is_dir() {
+        return Err(AppError::storage("Invalid accountant package storage directory"));
+    }
 
-    let package_suffix = package_suffix_from_key(&idempotency_key);
-    let package_root = package_dir.join(format!("{}-{}", input.fiscal_year, package_suffix));
+    // A package and its job share one collision-resistant identity. Never write
+    // into the final directory, even if it already exists and looks identical.
+    let job_id = Uuid::new_v4().to_string();
+    let package_root = package_dir.join(format!("{}-{}", input.fiscal_year, job_id));
     let rel_package = format!(
         "accountant-packages/{}-{}/manifest.json",
-        input.fiscal_year, package_suffix
+        input.fiscal_year, job_id
     );
-
+    let stage = tempfile::Builder::new()
+        .prefix(".accountant-package-stage-")
+        .tempdir_in(&package_dir)?;
     let summary = write_accountant_package_files(
         pool,
         workspace_id,
         input,
-        &idempotency_key,
-        &package_root,
+        stage.path(),
         &rel_package,
     )
     .await?;
+    let staged_manifest = summary.manifest.clone();
+    let stage = tokio::task::spawn_blocking(move || {
+        publication::verify_exact_directory(stage.path(), &staged_manifest)?;
+        Ok::<_, AppError>(stage)
+    })
+    .await
+    .map_err(crate::error::redacted_internal_from)??;
 
     let payload = serde_json::to_string(&IdempotentAccountantExportPayload {
         fiscal_year: input.fiscal_year,
@@ -609,48 +605,59 @@ pub async fn accountant_package_export_create(
     })
     .map_err(|e| AppError::internal(e.to_string()))?;
 
-    match sqlx::query(
+    // Take the SQLite writer with the scoped insert as the first statement.
+    // Only the winner may move its stage. Job and audit commit together.
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
         r#"
         INSERT INTO local_jobs (id, workspace_id, job_type, status, payload_json, idempotency_key)
         VALUES (?1, ?2, ?3, 'succeeded', ?4, ?5)
+        ON CONFLICT (workspace_id, job_type, idempotency_key) WHERE idempotency_key IS NOT NULL
+        DO NOTHING
         "#,
     )
-    .bind(Uuid::new_v4().to_string())
+    .bind(&job_id)
     .bind(workspace_id)
     .bind(JOB_ACCOUNTANT_EXPORT)
     .bind(&payload)
     .bind(&idempotency_key)
-    .execute(pool)
-    .await
-    {
-        Ok(_) => {}
-        Err(error) if crate::error::is_sqlite_unique_violation(&error) => {
-            if let Some(cached) =
-                check_accountant_export_idempotency(pool, workspace_id, &idempotency_key).await?
-            {
-                if cached.fiscal_year != input.fiscal_year {
-                    return Err(idempotency_fiscal_year_mismatch());
-                }
-                return replay_accountant_package(pool, workspace_id, input, &cached).await;
-            }
-            return Err(error.into());
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        tx.rollback().await?;
+        drop(stage);
+        let cached = check_accountant_export_idempotency(pool, workspace_id, &idempotency_key)
+            .await?
+            .ok_or_else(invalid_cached_package)?;
+        if cached.fiscal_year != input.fiscal_year {
+            return Err(idempotency_fiscal_year_mismatch());
         }
-        Err(error) => return Err(error.into()),
+        return replay_accountant_package(pool, workspace_id, input, &cached).await;
     }
 
-    record_event(
-        pool,
+    record_event_tx(
+        &mut *tx,
         workspace_id,
-        "accountant_package_export_create",
+        JOB_ACCOUNTANT_EXPORT,
         "accountant_package",
-        Some(&idempotency_key),
+        Some(&job_id),
         &serde_json::json!({
             "packagePath": summary.package_path,
             "fiscalYear": input.fiscal_year,
+            "idempotencyKey": idempotency_key,
         })
         .to_string(),
     )
     .await?;
+    tokio::task::spawn_blocking(move || {
+        publication::rename_noreplace(stage.path(), &package_root).map_err(AppError::from)
+    })
+    .await
+    .map_err(crate::error::redacted_internal_from)??;
+    // A crash/failed commit after rename may leave a complete UUID orphan. Do
+    // not delete or adopt it: no committed job means it is not replayable.
+    tx.commit().await?;
 
     publish_accountant_summary(
         pool,

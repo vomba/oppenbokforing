@@ -61,13 +61,15 @@ stage is private; fully descriptor-relative, no-follow access is not implemented
 Normal failures clean up the private stage; process termination may leave a hidden
 staging directory. Shared `paths.rs` directory publication is not changed.
 
-Internal package directory identities still lack no-clobber guarantees. File
-publication, job storage, and audit do not form one transaction. Those are a
-separate #47 UUID/job-transaction slice; an external collision on a fresh request
-may leave a completed internal package/job that can be retried elsewhere.
-
-Nested SIE creation still honors saved export defaults.
-`security-privacy` owns these gaps, and `local-sqlite` retains the transaction requirement.
+New internal packages use a UUID shared with the completed job and audit.
+The ledger is rendered directly from the SIE read snapshot into private
+staging, without standalone SIE jobs or copies. Optional year-end artifacts
+are sourced separately; the package does not claim a cross-domain snapshot.
+The verified stage moves using the same exclusive rename before the job and
+audit commit. Only the idempotency winner may publish internally. A failed
+commit or crash between move and commit can leave a complete but unreferenced
+directory; retry does not adopt it. An external collision can be retried to a
+different location using the verified internal package.
 
 A successful export is a local handoff, not proof an accountant accepted it or a
 return was submitted.

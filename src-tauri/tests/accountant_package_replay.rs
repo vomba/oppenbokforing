@@ -222,6 +222,22 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn corrupt_completed_payload_does_not_expose_a_retained_path() {
+    let fixture = Fixture::new().await;
+    fixture.create().await.unwrap();
+    let mut payload = fixture.payload().await;
+    let retained_path = fixture.exports.join("private-accountant-handoff");
+    let marker = "private-accountant-handoff";
+    payload["fiscalYear"] = retained_path.to_string_lossy().as_ref().into();
+    fixture.set_payload(payload).await;
+
+    let error = fixture.create().await.expect_err("corrupt cache must fail");
+    assert_eq!(error.code, "internal_error");
+    assert!(!serde_json::to_string(&error).unwrap().contains(marker));
+    fixture.assert_rejected_read_only("corrupt replay payload").await;
+}
+
+#[tokio::test]
 async fn fresh_identity_does_not_overwrite_old_deterministic_directory() {
     let fixture = Fixture::new().await;
     let suffix = &digest(input().idempotency_key.as_bytes())[..8];

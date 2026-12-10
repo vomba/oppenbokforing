@@ -181,7 +181,7 @@ async fn check_accountant_export_idempotency(
     };
 
     let parsed: IdempotentAccountantExportPayload =
-        serde_json::from_str(&json).map_err(|e| AppError::internal(e.to_string()))?;
+        serde_json::from_str(&json).map_err(crate::error::redacted_internal_from)?;
     Ok(Some(parsed))
 }
 
@@ -252,7 +252,7 @@ async fn write_accountant_package_files(
     fs::write(
         &evidence_path,
         serde_json::to_string_pretty(&evidence_index)
-            .map_err(|e| AppError::internal(e.to_string()))?,
+            .map_err(crate::error::redacted_internal_from)?,
     )
     .map_err(AppError::from)?;
     let (evidence_hash, evidence_bytes) = hash_file(&evidence_path, None)?;
@@ -288,7 +288,7 @@ async fn write_accountant_package_files(
     let manifest_path = package_root.join("manifest.json");
     fs::write(
         &manifest_path,
-        serde_json::to_string_pretty(&manifest).map_err(|e| AppError::internal(e.to_string()))?,
+        serde_json::to_string_pretty(&manifest).map_err(crate::error::redacted_internal_from)?,
     )
     .map_err(AppError::from)?;
 
@@ -421,7 +421,7 @@ fn verify_package_contents(
     let on_disk: serde_json::Value =
         serde_json::from_slice(&manifest_bytes).map_err(|_| invalid_cached_package())?;
     let expected_value =
-        serde_json::to_value(expected).map_err(|e| AppError::internal(e.to_string()))?;
+        serde_json::to_value(expected).map_err(crate::error::redacted_internal_from)?;
     if on_disk != expected_value {
         return Err(invalid_cached_package());
     }
@@ -603,7 +603,7 @@ pub async fn accountant_package_export_create(
         package_path: summary.package_path.clone(),
         manifest: summary.manifest.clone(),
     })
-    .map_err(|e| AppError::internal(e.to_string()))?;
+    .map_err(crate::error::redacted_internal_from)?;
 
     // Take the SQLite writer with the scoped insert as the first statement.
     // Only the winner may move its stage. Job and audit commit together.

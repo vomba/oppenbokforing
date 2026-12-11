@@ -740,10 +740,9 @@ pub async fn accountant_package_import_validate(
                 workspace_name: manifest.workspace_name.clone(),
                 fiscal_year: manifest.fiscal_year,
                 entry_count: manifest.entries.len(),
-                manual_fallback_hint: format!(
-                    "Missing entry {}. Re-export the accountant package or attach ledger.sie manually.",
-                    entry.relative_path
-                ),
+                manual_fallback_hint:
+                    "Missing package entry. Re-export the accountant package or attach ledger.sie manually."
+                        .to_string(),
             });
         }
         let (hash, _) = hash_file(&file_path, Some(MAX_VALIDATE_HASH_BYTES))?;

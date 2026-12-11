@@ -266,6 +266,86 @@ async fn m6_accountant_package_export_and_validate() {
 }
 
 #[tokio::test]
+async fn m6_missing_package_entry_hint_is_actionable_without_manifest_filename() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempdir().expect("tempdir");
+    let (pool, workspace_id, data_dir) = setup_workspace_with_invoice(&dir).await;
+    let package = accountant_package::accountant_package_export_create(
+        &pool,
+        &workspace_id,
+        &AccountantPackageExportCreateInput {
+            fiscal_year: 2026,
+            idempotency_key: "missing-entry-hint".to_string(),
+            export_directory: None,
+        },
+    )
+    .await
+    .expect("export package");
+
+    let private_filename = "private-client-payroll-2026.sie";
+    let mut manifest = serde_json::to_value(&package.manifest).expect("manifest value");
+    manifest["entries"][0]["relativePath"] = private_filename.into();
+    manifest.as_object_mut().unwrap().remove("manifestSha256");
+    manifest["manifestSha256"] = format!("{:x}", Sha256::digest(manifest.to_string().as_bytes())).into();
+    let manifest_path = data_dir.join("exports").join(&package.package_path);
+    fs::write(&manifest_path, manifest.to_string()).expect("write manifest with absent entry");
+    assert!(!manifest_path.parent().unwrap().join(private_filename).exists());
+
+    let validation = accountant_package::accountant_package_import_validate(
+        &pool,
+        &workspace_id,
+        &AccountantPackageImportValidateInput {
+            package_path: package.package_path,
+        },
+    )
+    .await
+    .expect("missing entry returns an invalid summary, not an error");
+
+    assert!(!validation.valid);
+    assert_eq!(validation.workspace_id, workspace_id);
+    assert_eq!(validation.fiscal_year, 2026);
+    assert_eq!(validation.entry_count, package.manifest.entries.len());
+    let public_summary = serde_json::to_string(&validation).expect("serialize public summary");
+    assert!(
+        !public_summary.contains(private_filename),
+        "public summary must not echo the manifest-controlled filename: {public_summary}"
+    );
+    assert_eq!(
+        validation.manual_fallback_hint,
+        "Missing package entry. Re-export the accountant package or attach ledger.sie manually."
+    );
+}
+
+#[test]
+fn m6_malformed_recent_data_has_generic_public_errors() {
+    use oppenbokforing_desktop_lib::recent::{list_recent_workspaces, record_recent_workspace};
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("recent_workspaces.json");
+    // Valid JSON but the wrong shape: serde's diagnostic includes this private value.
+    let malformed = br#""/Users/private-client/payroll/workspace.sqlite""#;
+    fs::write(&path, malformed).expect("write malformed recent data");
+
+    let errors = [
+        list_recent_workspaces(dir.path()).expect_err("reject malformed recent list"),
+        record_recent_workspace(dir.path(), "new-id", "New workspace", "/new/workspace.sqlite")
+            .expect_err("record must reject rather than overwrite malformed recent data"),
+    ];
+    for error in errors {
+        assert_eq!(
+            serde_json::to_value(&error).expect("serialize public error"),
+            serde_json::json!({
+                "code": "storage_error",
+                "message": "A file operation failed. Try again or reopen the workspace.",
+                "details": null,
+            })
+        );
+    }
+    assert_eq!(fs::read(path).expect("read retained recent data"), malformed);
+}
+
+#[tokio::test]
 async fn m6_accountant_package_export_to_external_dir_then_validate() {
     let dir = tempdir().expect("tempdir");
     let (pool, workspace_id, _) = setup_workspace_with_invoice(&dir).await;

@@ -61,6 +61,16 @@ impl AppError {
         }
     }
 
+    pub fn workspace_in_use() -> Self {
+        Self {
+            code: "workspace_in_use".to_string(),
+            message: "This workspace is already in use. Close it in the other instance and try again."
+                .to_string(),
+            details: None,
+            unique_violation: false,
+        }
+    }
+
     pub fn workspace_not_open(message: impl Into<String>) -> Self {
         Self {
             code: "workspace_not_open".to_string(),

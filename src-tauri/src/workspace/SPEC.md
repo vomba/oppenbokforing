@@ -40,3 +40,17 @@ by `accounting-ledger`.
 
 Creating defaults for today's UTC year does not establish tax support for that
 year. `tax-rules` governs applicability and validated year extension.
+
+## Opt-in ownership adapter
+
+The headless adapter reserves an inactive epoch or active generation before
+opening a workspace and publishes metadata only with a prepared, owned session.
+Closing revokes admission immediately and makes the controller available only
+after accepted work, SQLx, and the ownership runtime have drained. A failed
+activation does not install partial metadata; an explicit retry needs a fresh
+inactive epoch. A failed create can leave an inactive directory on disk.
+
+The Tauri command facade still uses legacy unowned pools. Do not treat this
+adapter or its tests as desktop enforcement; production rollout also needs
+owned dispatch for workspace commands and child jobs, restore handling, and
+renderer fencing for stale successes and failures.

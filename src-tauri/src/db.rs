@@ -7,23 +7,20 @@ use sqlx::{
 
 use crate::error::AppError;
 
-async fn connect_pool(database_path: &Path, create_if_missing: bool) -> Result<SqlitePool, AppError> {
+/// Lazy construction lets the ownership supervisor close even failed startup.
+pub(crate) fn workspace_pool(database_path: &Path, create_if_missing: bool) -> SqlitePool {
     let connect_options = SqliteConnectOptions::new()
         .filename(database_path)
         .create_if_missing(create_if_missing);
-    let pool = SqlitePoolOptions::new()
+    SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(connect_options)
-        .await?;
+        .connect_lazy_with(connect_options)
+}
 
-    sqlx::query("PRAGMA foreign_keys = ON;")
-        .execute(&pool)
-        .await?;
-    sqlx::query("PRAGMA journal_mode = WAL;")
-        .execute(&pool)
-        .await?;
-
-    Ok(pool)
+async fn configure_pool(pool: &SqlitePool) -> Result<(), AppError> {
+    sqlx::query("PRAGMA foreign_keys = ON;").execute(pool).await?;
+    sqlx::query("PRAGMA journal_mode = WAL;").execute(pool).await?;
+    Ok(())
 }
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), AppError> {
@@ -33,8 +30,8 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), AppError> {
 
 /// Opens or creates a workspace database and applies migrations.
 pub async fn connect_workspace(database_path: &Path) -> Result<SqlitePool, AppError> {
-    let pool = connect_pool(database_path, true).await?;
-    run_migrations(&pool).await?;
+    let pool = workspace_pool(database_path, true);
+    initialize_workspace(&pool, database_path, true).await?;
     Ok(pool)
 }
 
@@ -48,7 +45,20 @@ pub async fn open_existing_workspace(database_path: &Path) -> Result<SqlitePool,
         ));
     }
 
-    let pool = connect_pool(database_path, false).await?;
+    let pool = workspace_pool(database_path, false);
+    initialize_workspace(&pool, database_path, false).await?;
+    Ok(pool)
+}
+
+pub(crate) async fn initialize_workspace(
+    pool: &SqlitePool,
+    registered_path: &Path,
+    create: bool,
+) -> Result<(), AppError> {
+    configure_pool(pool).await?;
+    if create {
+        return run_migrations(pool).await;
+    }
 
     let table_exists: Option<i64> = sqlx::query_scalar(
         r#"
@@ -57,7 +67,7 @@ pub async fn open_existing_workspace(database_path: &Path) -> Result<SqlitePool,
         LIMIT 1
         "#,
     )
-    .fetch_optional(&pool)
+    .fetch_optional(pool)
     .await?;
 
     if table_exists.is_none() {
@@ -67,14 +77,14 @@ pub async fn open_existing_workspace(database_path: &Path) -> Result<SqlitePool,
         ));
     }
 
-    let database_path_value = database_path.to_string_lossy().to_string();
+    let database_path_value = registered_path.to_string_lossy().to_string();
     let row = sqlx::query(
         r#"
         SELECT id FROM workspaces WHERE database_path = ?1 LIMIT 1
         "#,
     )
     .bind(&database_path_value)
-    .fetch_optional(&pool)
+    .fetch_optional(pool)
     .await?;
 
     if row.is_none() {
@@ -84,8 +94,21 @@ pub async fn open_existing_workspace(database_path: &Path) -> Result<SqlitePool,
         ));
     }
 
-    run_migrations(&pool).await?;
-    Ok(pool)
+    run_migrations(pool).await
+}
+
+/// Opt-in ownership boundary. Legacy raw-pool APIs above remain unguarded.
+pub async fn connect_owned_workspace(
+    database_path: &Path,
+) -> Result<crate::workspace::ownership::OwnedWorkspacePool, AppError> {
+    crate::workspace::ownership::open(database_path, true).await
+}
+
+/// Opens a registered workspace under the same ownership boundary as creation.
+pub async fn open_owned_existing_workspace(
+    database_path: &Path,
+) -> Result<crate::workspace::ownership::OwnedWorkspacePool, AppError> {
+    crate::workspace::ownership::open(database_path, false).await
 }
 
 /// Asserts a WAL checkpoint completed successfully before copying the database file.
